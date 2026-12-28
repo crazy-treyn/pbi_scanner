@@ -11,6 +11,7 @@ DuckDB extension for querying Power BI Semantic Models with DAX. The supported D
 - Multiple auth paths: `azure_cli`, `access_token`, and `service_principal`
 - DuckDB secret integration via `TYPE azure` secrets (`credential_chain` / `service_principal`)
 - Power BI locator support (`powerbi://...`) plus direct XMLA fast path (`https://.../xmla?...`)
+- Query an open Power BI Desktop model on Windows without publishing it
 - Local metadata cache for resolved targets/schemas (no token/secret persistence)
 - DuckDB-Wasm build support for `wasm_mvp` and `wasm_eh` (see [docs/wasm.md](docs/wasm.md))
 
@@ -20,7 +21,7 @@ DuckDB extension for querying Power BI Semantic Models with DAX. The supported D
 
 - DuckDB extension toolchain requirements (CMake, C++ build toolchain, OpenSSL)
 - Git with submodule support
-- Azure CLI (`az`) installed
+- Azure CLI (`az`) for the cloud quick start. [Power BI Desktop](#power-bi-desktop-windows) uses your Windows account instead.
 
 For browser DuckDB-Wasm usage, use `auth_mode := 'access_token'` and pass a
 short-lived token from the host application. Native auth paths such as
@@ -112,6 +113,29 @@ Replace the workspace and semantic model placeholders with values you can access
 ```sql
 Data Source=powerbi://api.powerbi.com/v1.0/myorg/Example%20Workspace;Initial Catalog=example_semantic_model;
 ```
+
+#### Power BI Desktop (Windows)
+
+Open a PBIX with an imported model. Run native DuckDB (MSVC build) on the same Windows machine, under the same account, with the [Microsoft Analysis Services OLE DB provider (MSOLAP)](https://learn.microsoft.com/analysis-services/client-libraries) installed for DuckDB's architecture. Desktop alone may not register the provider.
+
+In DAX Studio, connect to the open model and copy its `localhost` port and database ID. You can also get the port from `msmdsrv.port.txt` in the active Desktop workspace and the catalog from `SELECT CATALOG_NAME FROM $SYSTEM.DBSCHEMA_CATALOGS` in DAX Studio. Replace both example values below each time you reopen the PBIX.
+
+```sql
+SELECT * FROM dax_query(
+    'Data Source=powerbi://localhost:60790/OHW;Initial Catalog=11111111-1111-1111-1111-111111111111;',
+    'EVALUATE ROW("probe_ok", 1)'
+);
+```
+
+The path (`OHW` here) is a required label. The port selects the running Desktop instance and `Initial Catalog` selects the model. Use the same connection string with the metadata functions. Omit cloud authentication options, `Secret` and `EffectiveUserName`. The extension uses Windows authentication, skips the cloud resolver and metadata cache, and rounds `timeout_ms` up to whole seconds for MSOLAP.
+
+For CI, run the agent on the Desktop machine with the sample open. A hosted runner or DuckDB-Wasm cannot connect to Desktop on your laptop.
+
+**Windows thread impersonation is unsupported.** Desktop queries run on worker threads. A service impersonating a caller may execute the query as the service account instead. Run DuckDB under the intended Windows account and do not rely on thread impersonation to restrict access.
+
+Interrupting a query stops DuckDB from waiting for results. If MSOLAP is stuck connecting or reading data, its worker can finish cleanup in the background when the provider responds or times out. An interrupt does not guarantee that Desktop has already stopped work.
+
+If you embed DuckDB, the first Desktop query keeps COM's multithreaded apartment active until the host process exits. This prevents Windows from unloading MSOLAP while its background threads are still running. Each query closes its own connection.
 
 #### Direct XMLA Endpoint (Advanced / Resolved Path)
 

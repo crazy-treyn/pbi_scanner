@@ -5,12 +5,14 @@
 #include "connection_string.hpp"
 #include "dax_column_names.hpp"
 #include "dax_probe.hpp"
+#include "desktop.hpp"
 #include "metadata_cache.hpp"
 #include "pbi_scanner_util.hpp"
 #include "powerbi_resolver.hpp"
 #include "vector_writer.hpp"
 #include "xmla.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -42,21 +44,10 @@ static bool IsMwcXmlaUnauthorized(const string &xmla_auth_scheme,
 
 struct DaxQueryBindData : public TableFunctionData {
   DaxQueryBindData(PowerBIConnectionConfig config_p,
-                   PowerBIResolvedTarget target_p,
                    std::vector<XmlaColumn> columns_p, string dax_text_p,
-                   string xmla_catalog_p, string xmla_auth_scheme_p,
-                   string access_token_p, string power_bi_aad_token_p,
-                   string effective_user_name_p, int64_t timeout_ms_p,
-                   std::shared_ptr<HttpClient> xmla_http_client_p = nullptr)
-      : config(std::move(config_p)), target(std::move(target_p)),
-        columns(std::move(columns_p)), dax_text(std::move(dax_text_p)),
-        xmla_catalog(std::move(xmla_catalog_p)),
-        xmla_auth_scheme(std::move(xmla_auth_scheme_p)),
-        access_token(std::move(access_token_p)),
-        power_bi_aad_token(std::move(power_bi_aad_token_p)),
-        effective_user_name(std::move(effective_user_name_p)),
-        timeout_ms(timeout_ms_p),
-        xmla_http_client(std::move(xmla_http_client_p)) {}
+                   int64_t timeout_ms_p)
+      : config(std::move(config_p)), columns(std::move(columns_p)),
+        dax_text(std::move(dax_text_p)), timeout_ms(timeout_ms_p) {}
 
   unique_ptr<FunctionData> Copy() const override {
     return make_uniq<DaxQueryBindData>(*this);
@@ -109,11 +100,13 @@ struct DaxQueryGlobalState : public GlobalTableFunctionState {
     request.statement = bind_data.dax_text;
     request.effective_user_name = bind_data.effective_user_name;
     request.timeout_ms = bind_data.timeout_ms;
-    if (bind_data.xmla_http_client) {
-      executor = make_uniq<XmlaExecutor>(bind_data.timeout_ms,
-                                         bind_data.xmla_http_client);
-    } else {
-      executor = make_uniq<XmlaExecutor>(bind_data.timeout_ms);
+    if (!bind_config.desktop_port) {
+      if (bind_data.xmla_http_client) {
+        executor = make_uniq<XmlaExecutor>(bind_data.timeout_ms,
+                                           bind_data.xmla_http_client);
+      } else {
+        executor = make_uniq<XmlaExecutor>(bind_data.timeout_ms);
+      }
     }
 #if PBI_SUPPORTS_BACKGROUND_THREADS
     worker = std::thread([this]() { RunWorker(); });
@@ -121,11 +114,18 @@ struct DaxQueryGlobalState : public GlobalTableFunctionState {
   }
 
   ~DaxQueryGlobalState() override {
-    stop_requested.store(true, std::memory_order_release);
+    bool stop_executor;
+    {
+      // EnqueueChunk must not miss shutdown between checking a full queue
+      // and going to sleep. Publish the stop under the queue's own lock.
+      std::lock_guard<std::mutex> guard(lock);
+      stop_requested.store(true, std::memory_order_release);
+      stop_executor = !finished;
+    }
 #if PBI_SUPPORTS_BACKGROUND_THREADS
     condition.notify_all();
 #endif
-    if (executor && !finished) {
+    if (stop_executor && executor) {
       executor->Stop();
     }
 #if PBI_SUPPORTS_BACKGROUND_THREADS
@@ -160,13 +160,21 @@ struct DaxQueryGlobalState : public GlobalTableFunctionState {
     return true;
 #else
     std::unique_lock<std::mutex> guard(lock);
-    condition.wait(guard, [&]() {
-      return stop_requested.load(std::memory_order_acquire) ||
-             !chunks.empty() || finished || !error.empty();
-    });
+    // Interrupt sets a flag without notifying the chunk queue. Check it even
+    // when the provider hasn't returned the first row yet.
+    while (chunks.empty() && !finished && error.empty() &&
+           !stop_requested.load(std::memory_order_acquire) &&
+           !context.IsInterrupted()) {
+      if (bind_config.desktop_port) {
+        condition.wait_for(guard, std::chrono::milliseconds(25));
+      } else {
+        condition.wait(guard);
+      }
+    }
     if (context.IsInterrupted()) {
       stop_requested.store(true, std::memory_order_release);
       guard.unlock();
+      condition.notify_all();
       if (executor) {
         executor->Stop();
       }
@@ -245,54 +253,62 @@ private:
 #endif
   }
 
+  void
+  ExecuteRows(const std::function<bool(const std::vector<Value> &)> &on_row) {
+    auto stopped = [&]() {
+      return stop_requested.load(std::memory_order_relaxed);
+    };
+    if (bind_config.desktop_port) {
+      QueryDesktop(bind_config, request.statement, request.timeout_ms, &columns,
+                   on_row, stopped);
+    } else {
+      executor->ExecuteStreaming(request, &columns, nullptr, on_row, stopped);
+    }
+  }
+
   void RunWorker() {
     auto worker_start = std::chrono::steady_clock::now();
     bool first_row_logged = false;
-    auto current_chunk = CreateChunk();
-    idx_t current_chunk_size = 0;
     bool retried_mwc_execute = false;
     bool retried_legacy_bearer_execute = false;
     bool finish_worker = false;
     while (!finish_worker) {
       try {
-        executor->ExecuteStreaming(
-            request, &columns, nullptr,
-            [&](const std::vector<Value> &row) {
-              if (DebugTimingsEnabled() && !first_row_logged) {
-                DebugTiming("ExecuteStreaming first row", worker_start);
-                first_row_logged = true;
-              }
-              if (current_chunk_size >= STANDARD_VECTOR_SIZE) {
-                current_chunk->SetCardinality(current_chunk_size);
-                if (!EnqueueChunk(std::move(current_chunk))) {
-                  return false;
-                }
-                current_chunk = CreateChunk();
-                current_chunk_size = 0;
-              }
+        auto current_chunk = CreateChunk();
+        idx_t current_chunk_size = 0;
+        ExecuteRows([&](const std::vector<Value> &row) {
+          if (DebugTimingsEnabled() && !first_row_logged) {
+            DebugTiming("ExecuteStreaming first row", worker_start);
+            first_row_logged = true;
+          }
+          if (current_chunk_size >= STANDARD_VECTOR_SIZE) {
+            current_chunk->SetCardinality(current_chunk_size);
+            current_chunk_size = 0;
+            if (!EnqueueChunk(std::move(current_chunk))) {
+              return false;
+            }
+            current_chunk = CreateChunk();
+          }
 
-              if (row.size() != columns.size()) {
-                throw IOException(
-                    "XMLA row column count (%llu) does not match bound schema "
-                    "(%llu)",
-                    static_cast<unsigned long long>(row.size()),
-                    static_cast<unsigned long long>(columns.size()));
-              }
+          if (row.size() != columns.size()) {
+            throw IOException(
+                "XMLA row column count (%llu) does not match bound schema "
+                "(%llu)",
+                row.size(), columns.size());
+          }
 
-              for (idx_t column_idx = 0; column_idx < row.size();
-                   column_idx++) {
-                auto &vector = current_chunk->data[column_idx];
-                if (!TrySetFlatVectorValue(vector, current_chunk_size,
-                                           row[column_idx],
-                                           column_types[column_idx])) {
-                  vector.SetValue(current_chunk_size, row[column_idx]);
-                }
-              }
-              current_chunk_size++;
-              produced_rows++;
-              return true;
-            },
-            [&]() { return stop_requested.load(std::memory_order_relaxed); });
+          for (idx_t column_idx = 0; column_idx < row.size(); column_idx++) {
+            auto &vector = current_chunk->data[column_idx];
+            if (!TrySetFlatVectorValue(vector, current_chunk_size,
+                                       row[column_idx],
+                                       column_types[column_idx])) {
+              vector.SetValue(current_chunk_size, row[column_idx]);
+            }
+          }
+          current_chunk_size++;
+          produced_rows++;
+          return true;
+        });
 
         if (current_chunk_size > 0) {
           current_chunk->SetCardinality(current_chunk_size);
@@ -302,6 +318,11 @@ private:
         }
         finish_worker = true;
       } catch (const Exception &ex) {
+        if (bind_config.desktop_port) {
+          std::lock_guard<std::mutex> guard(lock);
+          error = ErrorData(ex).RawMessage();
+          break;
+        }
         if (!retried_mwc_execute &&
             IsMwcXmlaUnauthorized(request.auth_scheme, ex.what()) &&
             !power_bi_aad_token.empty() &&
@@ -315,8 +336,6 @@ private:
               bind_config.endpoint, bind_target, power_bi_aad_token,
               request.timeout_ms, true);
           executor = make_uniq<XmlaExecutor>(request.timeout_ms);
-          current_chunk = CreateChunk();
-          current_chunk_size = 0;
           continue;
         }
         if (!retried_legacy_bearer_execute &&
@@ -338,8 +357,6 @@ private:
             request.access_token = power_bi_aad_token;
             request.xmla_server.clear();
             executor = make_uniq<XmlaExecutor>(request.timeout_ms);
-            current_chunk = CreateChunk();
-            current_chunk_size = 0;
             continue;
           } catch (const Exception &retry_ex) {
             std::lock_guard<std::mutex> guard(lock);
@@ -365,10 +382,12 @@ private:
         error = ex.what();
         finish_worker = true;
       } catch (const std::exception &ex) {
-        InvalidateCachedSchema(bind_target, request.statement,
-                               request.effective_user_name);
-        if (!bind_config.is_direct_xmla) {
-          InvalidateCachedTarget(bind_config);
+        if (!bind_config.desktop_port) {
+          InvalidateCachedSchema(bind_target, request.statement,
+                                 request.effective_user_name);
+          if (!bind_config.is_direct_xmla) {
+            InvalidateCachedTarget(bind_config);
+          }
         }
         std::lock_guard<std::mutex> guard(lock);
         error = ex.what();
@@ -555,35 +574,36 @@ static bool TryRecoverFromProbeFailure(
   return true;
 }
 
-static unique_ptr<FunctionData> DaxQueryBind(ClientContext &context,
-                                             TableFunctionBindInput &input,
-                                             vector<LogicalType> &return_types,
-#ifdef PBI_DUCKDB_MAIN_SIGNATURES
-                                             vector<Identifier> &names) {
-#else
-                                             vector<string> &names) {
-#endif
-  auto connection_string = input.inputs[0].GetValue<string>();
-  auto dax_text = input.table_function.GetExtraInfo();
-  if (dax_text.empty()) {
-    dax_text = input.inputs[1].GetValue<string>();
+static unique_ptr<DaxQueryBindData>
+BindDaxSource(ClientContext &context, PowerBIConnectionConfig config,
+              string dax_text, const named_parameter_map_t &named_parameters) {
+  if (config.desktop_port) {
+    Value allowed;
+    if (!context.TryGetCurrentSetting("enable_external_access", allowed) ||
+        !allowed.GetValue<bool>()) {
+      throw PermissionException("Power BI Desktop requires external access");
+    }
+    if (!config.secret_name.empty() || !config.effective_user_name.empty()) {
+      throw InvalidInputException("Power BI Desktop uses the current Windows "
+                                  "account; omit Secret and EffectiveUserName");
+    }
+    for (auto key : {"auth_mode", "access_token", "secret_name", "tenant_id",
+                     "client_id", "client_secret", "effective_user_name"}) {
+      if (HasNonNullNamedParameter(named_parameters, key)) {
+        throw InvalidInputException(
+            "Power BI Desktop uses the current Windows account; omit %s", key);
+      }
+    }
+    auto timeout = ResolveTimeoutMs(config, named_parameters);
+    auto probe = BuildLimitedDaxSchemaProbe(
+        dax_text, ResolveSchemaProbeRows(named_parameters));
+    auto columns = QueryDesktop(
+        config, probe, timeout, nullptr, nullptr,
+        [&]() { return context.IsInterrupted(); },
+        probe == dax_text ? nullptr : &dax_text);
+    return make_uniq<DaxQueryBindData>(std::move(config), std::move(columns),
+                                       std::move(dax_text), timeout);
   }
-  auto named_parameters =
-      pbi_compat::CopyBindNamedParameters(input.named_parameters);
-
-  auto config = ParsePowerBIConnectionString(connection_string);
-  if (PbiIsBrowserPlatform() && !config.is_direct_xmla) {
-    throw InvalidInputException(
-        "powerbi:// locators are not supported directly in DuckDB-Wasm because "
-        "Power BI REST calls require CORS or a backend proxy; use a direct "
-        "https:// or loopback http:// XMLA connection string instead");
-  }
-  auto trimmed_dax = dax_text;
-  StringUtil::Trim(trimmed_dax);
-  if (trimmed_dax.empty()) {
-    throw InvalidInputException("dax_text is required");
-  }
-
   auto bind_start = std::chrono::steady_clock::now();
   auto access_token_start = std::chrono::steady_clock::now();
   auto power_bi_aad_token =
@@ -689,6 +709,47 @@ static unique_ptr<FunctionData> DaxQueryBind(ClientContext &context,
     StoreCachedSchema(target, dax_text, effective_user_name, columns);
   }
   DebugTiming("DaxQueryBind total", bind_start);
+  auto data = make_uniq<DaxQueryBindData>(std::move(config), std::move(columns),
+                                          std::move(dax_text), timeout_ms);
+  data->target = std::move(target);
+  data->xmla_catalog = std::move(xmla_catalog);
+  data->xmla_auth_scheme = std::move(xmla_auth_scheme);
+  data->access_token = std::move(xmla_access_token);
+  data->power_bi_aad_token = std::move(power_bi_aad_token);
+  data->effective_user_name = std::move(effective_user_name);
+  data->xmla_http_client = std::move(xmla_http_client);
+  return data;
+}
+
+static unique_ptr<FunctionData> DaxQueryBind(ClientContext &context,
+                                             TableFunctionBindInput &input,
+                                             vector<LogicalType> &return_types,
+#ifdef PBI_DUCKDB_MAIN_SIGNATURES
+                                             vector<Identifier> &names) {
+#else
+                                             vector<string> &names) {
+#endif
+  auto connection_string = input.inputs[0].GetValue<string>();
+  auto dax_text = input.table_function.GetExtraInfo();
+  if (dax_text.empty()) {
+    dax_text = input.inputs[1].GetValue<string>();
+  }
+  auto named_parameters =
+      pbi_compat::CopyBindNamedParameters(input.named_parameters);
+
+  auto config = ParsePowerBIConnectionString(connection_string);
+  if (PbiIsBrowserPlatform() && !config.is_direct_xmla) {
+    throw InvalidInputException(
+        "powerbi:// locators are not supported directly in DuckDB-Wasm because "
+        "Power BI REST calls require CORS or a backend proxy; use a direct "
+        "https:// or loopback http:// XMLA connection string instead");
+  }
+  if (Trimmed(dax_text).empty()) {
+    throw InvalidInputException("dax_text is required");
+  }
+  auto data = BindDaxSource(context, std::move(config), std::move(dax_text),
+                            named_parameters);
+  const auto &columns = data->columns;
   if (columns.empty()) {
     throw IOException("DAX query returned no columns");
   }
@@ -711,11 +772,7 @@ static unique_ptr<FunctionData> DaxQueryBind(ClientContext &context,
 #endif
   }
 
-  return make_uniq<DaxQueryBindData>(
-      std::move(config), std::move(target), std::move(columns),
-      std::move(dax_text), std::move(xmla_catalog), std::move(xmla_auth_scheme),
-      std::move(xmla_access_token), std::move(power_bi_aad_token),
-      std::move(effective_user_name), timeout_ms, std::move(xmla_http_client));
+  return data;
 }
 
 static unique_ptr<GlobalTableFunctionState>

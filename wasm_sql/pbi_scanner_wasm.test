@@ -195,6 +195,16 @@ FROM dax_query(
 powerbi:// locators are not supported directly in DuckDB-Wasm
 
 statement error
+SELECT * FROM dax_query('Data Source=powerbi://localhost:60790/OHW;Initial Catalog=sample;', 'EVALUATE ROW("probe_ok", 1)');
+----
+powerbi:// locators are not supported directly in DuckDB-Wasm
+
+statement error
+SELECT * FROM dax_query('Data Source=powerbi://localhost:65536/OHW;Initial Catalog=sample;', 'EVALUATE ROW("probe_ok", 1)');
+----
+Power BI Desktop requires a localhost port from 1 to 65535
+
+statement error
 SELECT *
 FROM dax_query(
     'Data Source=http://127.0.0.1:9999/xmla;Initial Catalog=mock;',

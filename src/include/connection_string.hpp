@@ -16,6 +16,7 @@ struct PowerBIConnectionConfig {
   std::string data_source;
   std::string initial_catalog;
   bool is_direct_xmla = false;
+  uint16_t desktop_port = 0;
   std::string secret_name;
   std::string effective_user_name;
   int64_t timeout_ms = 0;

@@ -188,6 +188,21 @@ PowerBIConnectionConfig ParsePowerBIConnectionString(const std::string &raw) {
     result.is_direct_xmla = true;
   } else {
     result.endpoint = ParsePowerBIEndpoint(result.data_source);
+    auto host = StringUtil::Lower(result.endpoint.host);
+    if (host == "localhost" || StringUtil::StartsWith(host, "localhost:")) {
+      auto port = host == "localhost" ? string()
+                                      : host.substr(sizeof("localhost:") - 1);
+      uint32_t number = 0;
+      if (!port.empty() && port.size() <= 5 &&
+          port.find_first_not_of("0123456789") == string::npos) {
+        number = static_cast<uint32_t>(std::stoul(port));
+      }
+      if (number == 0 || number > 65535) {
+        throw InvalidInputException(
+            "Power BI Desktop requires a localhost port from 1 to 65535");
+      }
+      result.desktop_port = static_cast<uint16_t>(number);
+    }
   }
   return result;
 }

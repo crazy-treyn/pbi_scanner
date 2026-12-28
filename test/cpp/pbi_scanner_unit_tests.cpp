@@ -204,6 +204,14 @@ TEST_CASE("DAX schema probe", "[dax_probe]") {
   REQUIRE(BuildDaxSchemaProbeForTesting("EVALUATE ROW(\"x\", 1) ORDER BY [x]",
                                         10) ==
           "EVALUATE TOPN(10, ROW(\"x\", 1))");
+  REQUIRE(
+      BuildDaxSchemaProbeForTesting("EVALUATE ROW(\"x\", 1) ORDER\r\n  BY [x]",
+                                    10) == "EVALUATE TOPN(10, ROW(\"x\", 1))");
+  for (auto comment : {"// explanation", "-- explanation"}) {
+    auto expression = string("ROW(\"x\", 1) ") + comment;
+    REQUIRE(BuildDaxSchemaProbeForTesting("EVALUATE " + expression, 100) ==
+            "EVALUATE TOPN(100, " + expression + "\n)");
+  }
 
   auto summarizing = StringUtil::Replace(
       BuildDaxSchemaProbeForTesting(
@@ -320,6 +328,7 @@ TEST_CASE("Parse direct XMLA connection strings", "[connection_string]") {
   auto loopback_localhost = ParsePowerBIConnectionString(
       "Data Source=http://localhost/xmla;Initial Catalog=mock;");
   REQUIRE(loopback_localhost.is_direct_xmla);
+  REQUIRE(loopback_localhost.desktop_port == 0);
 
   REQUIRE_THROWS_WITH(
       ParsePowerBIConnectionString(
@@ -336,6 +345,42 @@ TEST_CASE("Parse direct XMLA connection strings", "[connection_string]") {
       "Initial Catalog=example_semantic_model;");
   REQUIRE(!powerbi.is_direct_xmla);
   REQUIRE(powerbi.endpoint.workspace_name == "Example Workspace");
+}
+
+TEST_CASE("Desktop locators only accept a local port", "[connection_string]") {
+  auto parse = [](const string &host) {
+    return ParsePowerBIConnectionString("Data Source=powerbi://" + host +
+                                        "/OHW;Initial Catalog=sample;");
+  };
+  REQUIRE(parse("localhost:60790").desktop_port == 60790);
+  REQUIRE(parse("LOCALHOST:65535").desktop_port == 65535);
+  REQUIRE(parse("localhost.example:60790").desktop_port == 0);
+  for (auto host :
+       {"localhost", "localhost:", "localhost:0", "localhost:65536",
+        "localhost:123@remote", "localhost:+123", "localhost:123:4"}) {
+    REQUIRE_THROWS_WITH(parse(host),
+                        Catch::Matchers::Contains("localhost port"));
+  }
+}
+
+TEST_CASE("Desktop queries require external access", "[desktop]") {
+  DuckDB db(nullptr);
+  ExtensionHelper::LoadExtension(db, "pbi_scanner");
+  Connection con(db);
+  REQUIRE(!con.Query("SET enable_external_access = false")->HasError());
+
+  const string locator =
+      "'Data Source=powerbi://localhost:60790/OHW;Initial Catalog=sample;'";
+  for (const auto &source :
+       {"dax_query(" + locator + ", 'EVALUATE ROW(\"x\", 1)')",
+        "pbi_tables(" + locator + ")"}) {
+    auto result = con.Query("SELECT * FROM " + source);
+    REQUIRE(result->HasError());
+    REQUIRE(result->GetErrorType() == ExceptionType::PERMISSION);
+    REQUIRE_THAT(
+        result->GetError(),
+        Catch::Matchers::Contains("Power BI Desktop requires external access"));
+  }
 }
 
 TEST_CASE("Resolve normalize dax column names setting", "[dax_column_names]") {

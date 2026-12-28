@@ -22,6 +22,10 @@ if(NOT EMSCRIPTEN)
 endif()
 
 function(target_link_pbi_scanner_deps target)
+  if(MSVC)
+    target_include_directories(${target} PRIVATE "$ENV{CommonProgramFiles}/System/ado")
+    target_link_libraries(${target} ole32 oleaut32 optimized comsuppw debug comsuppwd)
+  endif()
   if(NOT EMSCRIPTEN)
     target_compile_definitions(${target} PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
     target_link_libraries(${target} OpenSSL::SSL OpenSSL::Crypto)
@@ -43,6 +47,7 @@ set(EXTENSION_SOURCES
     src/dax_probe.cpp
     src/dax_column_names.cpp
     src/dax_query.cpp
+    src/desktop.cpp
     src/metadata_cache.cpp
     src/vector_writer.cpp
     src/auth.cpp

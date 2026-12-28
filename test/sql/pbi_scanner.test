@@ -191,6 +191,31 @@ FROM dax_query(
 Initial Catalog is required
 
 statement error
+SELECT * FROM dax_query('Data Source=powerbi://localhost:65536/OHW;Initial Catalog=sample;', 'EVALUATE ROW("probe_ok", 1)');
+----
+Power BI Desktop requires a localhost port from 1 to 65535
+
+statement error
+SELECT * FROM dax_query('Data Source=powerbi://localhost:60790/OHW;Initial Catalog=sample;', 'EVALUATE ROW("probe_ok", 1)', access_token := 'dummy');
+----
+Power BI Desktop uses the current Windows account; omit access_token
+
+statement error
+SELECT * FROM pbi_tables('Data Source=powerbi://localhost:60790/OHW;Initial Catalog=sample;', access_token := 'dummy');
+----
+Power BI Desktop uses the current Windows account; omit access_token
+
+statement error
+SELECT * FROM pbi_tables('Data Source=powerbi://localhost:60790/OHW;Initial Catalog=sample;Secret=example;');
+----
+Power BI Desktop uses the current Windows account; omit Secret and EffectiveUserName
+
+statement error
+SELECT * FROM pbi_tables('Data Source=powerbi://localhost:60790/OHW;Initial Catalog=sample;EffectiveUserName=example;');
+----
+Power BI Desktop uses the current Windows account; omit Secret and EffectiveUserName
+
+statement error
 SELECT *
 FROM dax_query(
     'Data Source=powerbi://api.powerbi.com/v1.0/myorg/Example%20Workspace;Initial Catalog=example_semantic_model;',

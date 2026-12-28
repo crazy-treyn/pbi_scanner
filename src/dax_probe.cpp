@@ -19,16 +19,24 @@ static bool KeywordAt(const string &statement, idx_t position,
   if (position + keyword.size() > statement.size()) {
     return false;
   }
-  for (idx_t i = 0; i < keyword.size(); i++) {
-    if (std::toupper(static_cast<unsigned char>(statement[position + i])) !=
-        std::toupper(static_cast<unsigned char>(keyword[i]))) {
+  auto end = position;
+  for (auto ch : keyword) {
+    if (end == statement.size()) {
+      return false;
+    }
+    if (ch == ' ' && std::isspace(static_cast<unsigned char>(statement[end]))) {
+      do {
+        end++;
+      } while (end < statement.size() &&
+               std::isspace(static_cast<unsigned char>(statement[end])));
+    } else if (std::toupper(static_cast<unsigned char>(statement[end++])) !=
+               ch) {
       return false;
     }
   }
   if (position > 0 && IsDaxIdentifierChar(statement[position - 1])) {
     return false;
   }
-  auto end = position + keyword.size();
   return end >= statement.size() || !IsDaxIdentifierChar(statement[end]);
 }
 
@@ -164,6 +172,11 @@ std::string BuildLimitedDaxSchemaProbe(const std::string &statement,
   probe += std::to_string(row_limit);
   probe += ", ";
   probe += table_expression;
+  // Keep the closing parenthesis outside any trailing line comment.
+  if (table_expression.find("//") != string::npos ||
+      table_expression.find("--") != string::npos) {
+    probe += "\n";
+  }
   probe += ")";
   return probe;
 }
