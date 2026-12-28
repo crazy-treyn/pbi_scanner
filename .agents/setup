@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo 'Checking native build packages'
+missing=()
+for package in build-essential cmake pkgconf libssl-dev zlib1g-dev ninja-build; do
+    if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) != installed ]]; then
+        missing+=("$package")
+    fi
+done
+if ((${#missing[@]})); then
+    time sudo apt-get update -qq
+    time sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+fi
+
+echo 'Checking DuckDB and extension-ci-tools'
+# DuckDB derives its build version from Git tags.
+time git submodule update --init --recursive
+
+echo 'Preparing benchmarks, clang-tidy and DuckDB formatters'
+time uv sync --locked --all-groups
+time uv tool install clang-format==11.0.1
+time uv tool install cmakelang==0.6.13
+
+echo 'Preparing Emscripten for WASM builds'
+version=3.1.71
+sdk="$HOME/.cache/emsdk-$version"
+if [[ ! -x $sdk/emsdk ]]; then
+    time git clone --depth 1 --branch "$version" https://github.com/emscripten-core/emsdk.git "$sdk"
+fi
+if [[ ! -f $sdk/.emscripten ]]; then
+    time "$sdk/emsdk" install "$version"
+    time "$sdk/emsdk" activate "$version"
+fi
+path_line="export PATH=\"$sdk/upstream/emscripten:\$PATH\""
+if ! grep -Fqx "$path_line" "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\n%s\n' "$path_line" >> "$HOME/.bash_profile"
+fi
+
+echo 'Preparing DuckDB-Wasm and Playwright Chromium'
+cd test/wasm
+# npm ci replaces node_modules even when the snapshot matches the lockfile.
+stamp=node_modules/.orb-dependencies
+if ! sha256sum --check --status "$stamp" 2>/dev/null || ! npm ls --all >/dev/null 2>&1; then
+    time npm ci --no-audit --no-fund --prefer-offline
+    sha256sum package.json package-lock.json > "$stamp"
+fi
+time node_modules/.bin/playwright install chromium --only-shell

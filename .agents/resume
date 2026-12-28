@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Offline builds and tests need no services or user credentials on wake.

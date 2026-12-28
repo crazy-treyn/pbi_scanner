@@ -14,3 +14,4 @@ test/wasm/.node-xmlhttprequest-sync-*
 .env
 .envrc
 *.local.env
+.amp/portals/*
