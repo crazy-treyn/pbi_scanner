@@ -1,6 +1,6 @@
 # pbi_scanner
 
-DuckDB extension for querying Power BI Semantic Models with DAX. The supported DuckDB release is v1.5.6.
+DuckDB extension for querying Power BI Semantic Models with DAX. The supported DuckDB release is v2.0.1.
 
 > **Experimental**: This extension is under active development. APIs, behavior, and performance characteristics may change between releases.
 
@@ -370,7 +370,7 @@ make test-pbi-offline
 ./build/release/pbi_scanner_unit_tests
 ```
 
-DuckDB-Wasm validation (requires Emscripten 3.1.71; see [docs/wasm.md](docs/wasm.md)):
+DuckDB-Wasm validation (requires Emscripten 6.0.9; see [docs/wasm.md](docs/wasm.md)):
 
 ```bash
 make wasm_eh
@@ -400,7 +400,7 @@ make format-fix
 
 ### Local Script Tooling
 
-Run helper scripts with [uv](https://docs.astral.sh/uv/):
+Run helper scripts with [uv](https://docs.astral.sh/uv/). The `bench` group requires Python 3.11 or newer:
 
 ```bash
 uv run bench_native_http.py --smoke

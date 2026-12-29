@@ -7,15 +7,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WASM_TEST_DIR = REPO_ROOT / "test" / "wasm"
+
+
 def default_extension(platform: str) -> Path:
-    return (
-        REPO_ROOT
-        / "build"
-        / platform
-        / "extension"
-        / "pbi_scanner"
-        / "pbi_scanner.duckdb_extension.wasm"
-    )
+    return REPO_ROOT / "build" / platform / "extension" / "pbi_scanner" / "pbi_scanner.duckdb_extension.wasm"
 
 
 def run(command, cwd=REPO_ROOT, env=None):
@@ -32,7 +27,7 @@ def main():
     )
     parser.add_argument(
         "--platform",
-        choices=["wasm_eh", "wasm_mvp"],
+        choices=["wasm_eh"],
         default="wasm_eh",
         help="DuckDB WASM platform directory under build/",
     )

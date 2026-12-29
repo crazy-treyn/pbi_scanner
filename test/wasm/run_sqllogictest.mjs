@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  bundleKeyForPlatform,
+  browserBundle,
   getExtensionPath,
   getRepoRoot,
   startBrowserAssetServer,
@@ -60,7 +60,6 @@ async function runTestFile(testPath, options) {
   const content = readFileSync(testPath, "utf8");
   const parsed = parseSqllogictest(content, testPath);
   const platform = process.env.PBI_WASM_DUCKDB_PLATFORM || "wasm_eh";
-  const skipStatementErrors = platform === "wasm_mvp";
 
   const assetServer = await startBrowserAssetServer({
     pageTitle: "pbi_scanner wasm sqllogictest",
@@ -71,18 +70,11 @@ async function runTestFile(testPath, options) {
     const results = await withBrowserPage(assetServer, async (page) => {
       await page.waitForFunction(() => typeof window.runSqllogictestFile === "function");
       return page.evaluate(
-        ({ bundleKey, extensionRepository, records, skipStatementErrors }) =>
-          window.runSqllogictestFile({
-            bundleKey,
-            extensionRepository,
-            records,
-            skipStatementErrors,
-          }),
+        (config) => window.runSqllogictestFile(config),
         {
-          bundleKey: bundleKeyForPlatform(),
+          bundle: browserBundle(),
           extensionRepository: assetServer.url,
           records: parsed.records,
-          skipStatementErrors,
         },
       );
     });

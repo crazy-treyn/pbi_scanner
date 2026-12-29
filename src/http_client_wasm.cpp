@@ -131,7 +131,7 @@ ExecuteWasmHttpRequest(HttpClient &client, const string &method,
         var headers = UTF8ToString($2);
         var bodyPtr = $3;
         var bodyLen = $4;
-        var timeoutMs = $5;
+        var timeoutMs = Number($5);
         var stopPtr = $6;
         var clientId = $7;
 

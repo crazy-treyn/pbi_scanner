@@ -14,7 +14,6 @@ if ((${#missing[@]})); then
 fi
 
 echo 'Checking DuckDB and extension-ci-tools'
-# DuckDB derives its build version from Git tags.
 time git submodule update --init --recursive
 
 echo 'Preparing benchmarks, clang-tidy and DuckDB formatters'
@@ -23,7 +22,7 @@ time uv tool install clang-format==11.0.1
 time uv tool install cmakelang==0.6.13
 
 echo 'Preparing Emscripten for WASM builds'
-version=3.1.71
+version=6.0.9
 sdk="$HOME/.cache/emsdk-$version"
 if [[ ! -x $sdk/emsdk ]]; then
     time git clone --depth 1 --branch "$version" https://github.com/emscripten-core/emsdk.git "$sdk"

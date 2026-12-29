@@ -26,13 +26,13 @@ for architecture and rationale.
 
 ### Prerequisites
 
-- Emscripten **3.1.71** (CI uses `mymindstorm/setup-emsdk@v13`)
+- Emscripten **6.0.9** (CI uses `emscripten-core/setup-emsdk@v16`)
 - Node 20+
 - From `test/wasm/`: `npm ci` and `npx playwright install --with-deps chromium`
 - Optional env vars:
   - `PBI_WASM_EXTENSION_PATH` — path to `pbi_scanner.duckdb_extension.wasm`
     (default: `build/wasm_eh/extension/pbi_scanner/pbi_scanner.duckdb_extension.wasm`)
-  - `PBI_WASM_DUCKDB_PLATFORM` — `wasm_eh` or `wasm_mvp` (default: `wasm_eh`)
+  - `PBI_WASM_DUCKDB_PLATFORM` — `wasm_eh` (default)
 
 After `make wasm_eh`, a convenience target runs both layers:
 
@@ -46,7 +46,6 @@ Run the credential-free end-to-end smoke with:
 
 ```bash
 uv run test/wasm/run_pbi_wasm_smoke.py --build
-uv run test/wasm/run_pbi_wasm_smoke.py --build --platform wasm_mvp
 ```
 
 The smoke harness (`test/wasm/smoke.mjs`) starts Playwright/Chromium, serves
@@ -72,11 +71,8 @@ errors on `wasm_eh`:
 - `auth_mode := 'service_principal'` with explicit credentials
 - `powerbi://` locators at bind time
 
-The `wasm_mvp` smoke validates the same extension load, function registration,
-`dax_query`, XMLA parsing, and access-token header path, but skips the negative
-error-message assertions. In the current DuckDB-Wasm MVP runtime, deliberate
-validation errors surface as runtime glue errors instead of the extension's
-`InvalidInputException` messages.
+DuckDB-Wasm's `base` bundle uses `wasm_eh`. It no longer ships an MVP worker,
+so `make wasm_mvp` checks compilation only.
 
 The mock XMLA endpoint is intentionally same-origin with the browser page. The
 WASM HTTP client uses synchronous browser XHR; Chromium blocks synchronous
@@ -91,7 +87,6 @@ Run offline SQL assertions against DuckDB-Wasm with:
 
 ```bash
 uv run test/wasm/run_pbi_wasm_sqllogictest.py --build
-uv run test/wasm/run_pbi_wasm_sqllogictest.py --build --platform wasm_mvp
 ```
 
 The sqllogictest harness (`test/wasm/run_sqllogictest.mjs`) uses the same browser
@@ -109,12 +104,9 @@ Supported directives: `query`, `statement ok`, `statement error`, `require`.
 Unsupported sqllogictest features (`loop`, `foreach`, hash results, multiple
 connections, etc.) are out of scope.
 
-On `wasm_mvp`, `statement error` records are skipped (same MVP runtime limitation
-as smoke negative checks). `wasm_eh` runs the full WASM sqllogictest file.
-
 ### CI
 
-GitHub Actions runs smoke and sqllogictest for both `wasm_eh` and `wasm_mvp` via
+GitHub Actions runs smoke and sqllogictest for `wasm_eh` via
 `.github/workflows/wasm-smoke.yml` on every push and pull request.
 
 ## Optional Live Semantic Model Test
@@ -174,22 +166,11 @@ the native baseline extension is missing. If the DAX query has nondeterministic
 row ordering, add an `ORDER BY` in the DAX query before relying on full row-by-row
 comparison.
 
-The live helper targets `wasm_eh` by default. `wasm_mvp` can be selected with
-`--platform wasm_mvp`, but large live queries may currently fail in
-DuckDB-Wasm's MVP runtime with `_setThrew is not defined`; use `wasm_eh` for the
-full live semantic-model proof.
-
 ## DuckDB-Wasm Version Alignment
 
-This extension is built against DuckDB **v1.5.6** (see the `duckdb/` submodule).
-The smoke harness pins `@duckdb/duckdb-wasm` in `test/wasm/package.json`
-(currently **1.33.1-dev65.0**, which embeds DuckDB **v1.5.6**, submodule
-`069cc9f9b5be802405797faecc284961b07c70ef`). Use a DuckDB-Wasm npm release whose
-embedded DuckDB version matches the extension you load; version skew can cause
-ABI or runtime failures. For example, `@duckdb/duckdb-wasm@1.29.0` embeds
-DuckDB `v1.1.1`, `@duckdb/duckdb-wasm@1.32.0` embeds DuckDB `v1.4.3`, and
-`@duckdb/duckdb-wasm@1.33.1-dev55.0` embeds DuckDB `v1.5.3`; none of those is
-suitable for testing this `v1.5.6` extension.
+The browser tests pin `@duckdb/duckdb-wasm@1.33.1-dev136.0` in `test/wasm/package.json`.
+Its `base` bundle embeds DuckDB **v2.0.1**, matching the `duckdb/` submodule.
+Check `PRAGMA version` in the browser before loading the extension in another host.
 
 When publishing or integrating in a host app, record both:
 

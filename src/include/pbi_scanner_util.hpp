@@ -1,8 +1,7 @@
 #pragma once
 
-#include "pbi_duckdb_compat.hpp"
-
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/named_parameter_map.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/function.hpp"
 
@@ -21,16 +20,16 @@ inline string Trimmed(const string &value) {
 }
 
 inline bool
-HasNonNullNamedParameter(const named_parameter_map_t &named_parameters,
+HasNonNullNamedParameter(const named_argument_map_t &named_parameters,
                          const char *name) {
-  auto entry = pbi_compat::FindNamedParameter(named_parameters, name);
+  auto entry = named_parameters.find(name);
   return entry != named_parameters.end() && !entry->second.IsNull();
 }
 
 inline string
-GetOptionalNamedParameter(const named_parameter_map_t &named_parameters,
+GetOptionalNamedParameter(const named_argument_map_t &named_parameters,
                           const char *name) {
-  auto entry = pbi_compat::FindNamedParameter(named_parameters, name);
+  auto entry = named_parameters.find(name);
   if (entry == named_parameters.end() || entry->second.IsNull()) {
     return string();
   }

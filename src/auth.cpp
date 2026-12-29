@@ -2,7 +2,6 @@
 
 #include "connection_string.hpp"
 #include "http_client.hpp"
-#include "pbi_duckdb_compat.hpp"
 #include "pbi_platform.hpp"
 #include "pbi_scanner_util.hpp"
 
@@ -226,7 +225,7 @@ static string GetOptionalSecretValue(const KeyValueSecret &secret,
   return Trimmed(value.ToString());
 }
 
-static bool HasDirectAuthInputs(const named_parameter_map_t &named_parameters) {
+static bool HasDirectAuthInputs(const named_argument_map_t &named_parameters) {
   return HasNonNullNamedParameter(named_parameters, "auth_mode") ||
          HasNonNullNamedParameter(named_parameters, "access_token") ||
          HasNonNullNamedParameter(named_parameters, "tenant_id") ||
@@ -236,7 +235,7 @@ static bool HasDirectAuthInputs(const named_parameter_map_t &named_parameters) {
 
 static string
 ResolveSecretReference(const PowerBIConnectionConfig &connection_config,
-                       const named_parameter_map_t &named_parameters) {
+                       const named_argument_map_t &named_parameters) {
   auto secret_from_parameter =
       GetOptionalNamedParameter(named_parameters, "secret_name");
   auto parameter_was_provided =
@@ -260,7 +259,7 @@ ResolveSecretReference(const PowerBIConnectionConfig &connection_config,
 }
 
 static string
-ResolveAccessTokenMode(const named_parameter_map_t &named_parameters) {
+ResolveAccessTokenMode(const named_argument_map_t &named_parameters) {
   auto explicit_token =
       GetOptionalNamedParameter(named_parameters, "access_token");
   if (!explicit_token.empty()) {
@@ -333,9 +332,9 @@ ResolveServicePrincipalCredentialsFromEnv(bool allow_legacy_fallback) {
   return credentials;
 }
 
-static ServicePrincipalCredentials ResolveServicePrincipalCredentials(
-    const named_parameter_map_t &named_parameters,
-    bool allow_legacy_env_fallback) {
+static ServicePrincipalCredentials
+ResolveServicePrincipalCredentials(const named_argument_map_t &named_parameters,
+                                   bool allow_legacy_env_fallback) {
   auto env_credentials =
       ResolveServicePrincipalCredentialsFromEnv(allow_legacy_env_fallback);
 
@@ -415,7 +414,7 @@ static string AcquireServicePrincipalTokenUncached(
 }
 
 static string
-ResolveServicePrincipalMode(const named_parameter_map_t &named_parameters) {
+ResolveServicePrincipalMode(const named_argument_map_t &named_parameters) {
   RejectUnsupportedBrowserAuth(
       "service_principal auth is not supported in browser DuckDB-Wasm; pass "
       "access_token explicitly or use a backend/proxy to acquire tokens");
@@ -444,7 +443,7 @@ static string ResolveSessionAuthMode(ClientContext &context) {
 
 static string
 ResolveDirectAuthMode(ClientContext &context,
-                      const named_parameter_map_t &named_parameters) {
+                      const named_argument_map_t &named_parameters) {
   auto auth_mode = StringUtil::Lower(
       GetOptionalNamedParameter(named_parameters, "auth_mode"));
   if (!auth_mode.empty()) {
@@ -470,7 +469,7 @@ ResolveDirectAuthMode(ClientContext &context,
 
 static string
 ResolveDirectAccessToken(ClientContext &context,
-                         const named_parameter_map_t &named_parameters) {
+                         const named_argument_map_t &named_parameters) {
   auto auth_mode = ResolveDirectAuthMode(context, named_parameters);
   if (auth_mode.empty() || auth_mode == "access_token") {
     return ResolveAccessTokenMode(named_parameters);
@@ -603,7 +602,7 @@ static string ResolveSecretBackedAccessToken(ClientContext &context,
   }
 
   auto &base_secret = *secret_entry->secret;
-  if (!StringUtil::CIEquals(pbi_compat::IdentifierName(base_secret.GetType()),
+  if (!StringUtil::CIEquals(base_secret.GetType().GetIdentifierName(),
                             "azure")) {
     throw InvalidInputException("Secret \"%s\" must be TYPE azure",
                                 secret_name);
@@ -616,8 +615,8 @@ static string ResolveSecretBackedAccessToken(ClientContext &context,
                                 secret_name);
   }
 
-  auto provider = StringUtil::Lower(
-      Trimmed(pbi_compat::IdentifierName(base_secret.GetProvider())));
+  auto provider =
+      StringUtil::Lower(Trimmed(base_secret.GetProvider().GetIdentifierName()));
   if (provider == "credential_chain") {
     return ResolveCredentialChainSecret(*key_value_secret, secret_name);
   }
@@ -644,7 +643,7 @@ static string ResolveSecretBackedAccessToken(ClientContext &context,
 string
 ResolvePowerBIAccessToken(ClientContext &context,
                           const PowerBIConnectionConfig &connection_config,
-                          const named_parameter_map_t &named_parameters) {
+                          const named_argument_map_t &named_parameters) {
   if (HasDirectAuthInputs(named_parameters)) {
     return ResolveDirectAccessToken(context, named_parameters);
   }

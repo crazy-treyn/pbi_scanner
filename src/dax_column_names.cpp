@@ -59,7 +59,7 @@ static string MakeUniqueColumnName(string name,
 } // namespace
 
 bool ResolveNormalizeDaxColumnNames(
-    ClientContext &context, const named_parameter_map_t &named_parameters) {
+    ClientContext &context, const named_argument_map_t &named_parameters) {
   auto entry = named_parameters.find("normalize_dax_column_names");
   if (entry != named_parameters.end() && !entry->second.IsNull()) {
     return entry->second.GetValue<bool>();

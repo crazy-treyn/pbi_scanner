@@ -2,29 +2,14 @@
 
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/types/date.hpp"
-#if __has_include("duckdb/common/vector/string_vector.hpp")
 #include "duckdb/common/vector/string_vector.hpp"
-#endif
-#if __has_include("duckdb/common/vector/flat_vector.hpp")
 #include "duckdb/common/vector/flat_vector.hpp"
-#define PBI_SCANNER_HAS_FLAT_VECTOR_GET_DATA_MUTABLE 1
-#else
-#define PBI_SCANNER_HAS_FLAT_VECTOR_GET_DATA_MUTABLE 0
-#endif
 
 #include <cmath>
 
 namespace duckdb {
 
 namespace {
-
-template <class T> static T *GetFlatVectorDataMutable(Vector &vector) {
-#if PBI_SCANNER_HAS_FLAT_VECTOR_GET_DATA_MUTABLE
-  return FlatVector::GetDataMutable<T>(vector);
-#else
-  return FlatVector::GetData<T>(vector);
-#endif
-}
 
 static bool TryConvertDoubleToDate(double serial_value, date_t &out_date) {
   if (!std::isfinite(serial_value)) {
@@ -64,35 +49,35 @@ bool TrySetFlatVectorValue(Vector &vector, idx_t row_idx, const Value &value,
   switch (target_type.id()) {
   case LogicalTypeId::BOOLEAN:
     if (value_type == LogicalTypeId::BOOLEAN) {
-      GetFlatVectorDataMutable<bool>(vector)[row_idx] =
+      FlatVector::GetDataMutable<bool>(vector)[row_idx] =
           value.GetValueUnsafe<bool>();
       return true;
     }
     break;
   case LogicalTypeId::BIGINT:
     if (value_type == LogicalTypeId::BIGINT) {
-      GetFlatVectorDataMutable<int64_t>(vector)[row_idx] =
+      FlatVector::GetDataMutable<int64_t>(vector)[row_idx] =
           value.GetValueUnsafe<int64_t>();
       return true;
     }
     break;
   case LogicalTypeId::UBIGINT:
     if (value_type == LogicalTypeId::UBIGINT) {
-      GetFlatVectorDataMutable<uint64_t>(vector)[row_idx] =
+      FlatVector::GetDataMutable<uint64_t>(vector)[row_idx] =
           value.GetValueUnsafe<uint64_t>();
       return true;
     }
     break;
   case LogicalTypeId::DOUBLE:
     if (value_type == LogicalTypeId::DOUBLE) {
-      GetFlatVectorDataMutable<double>(vector)[row_idx] =
+      FlatVector::GetDataMutable<double>(vector)[row_idx] =
           value.GetValueUnsafe<double>();
       return true;
     }
     break;
   case LogicalTypeId::DATE:
     if (value_type == LogicalTypeId::DATE) {
-      GetFlatVectorDataMutable<date_t>(vector)[row_idx] =
+      FlatVector::GetDataMutable<date_t>(vector)[row_idx] =
           value.GetValueUnsafe<date_t>();
       return true;
     }
@@ -100,28 +85,28 @@ bool TrySetFlatVectorValue(Vector &vector, idx_t row_idx, const Value &value,
       date_t converted_date;
       if (TryConvertDoubleToDate(value.GetValueUnsafe<double>(),
                                  converted_date)) {
-        GetFlatVectorDataMutable<date_t>(vector)[row_idx] = converted_date;
+        FlatVector::GetDataMutable<date_t>(vector)[row_idx] = converted_date;
         return true;
       }
     }
     break;
   case LogicalTypeId::TIME:
     if (value_type == LogicalTypeId::TIME) {
-      GetFlatVectorDataMutable<dtime_t>(vector)[row_idx] =
+      FlatVector::GetDataMutable<dtime_t>(vector)[row_idx] =
           value.GetValueUnsafe<dtime_t>();
       return true;
     }
     break;
   case LogicalTypeId::TIMESTAMP:
     if (value_type == LogicalTypeId::TIMESTAMP) {
-      GetFlatVectorDataMutable<timestamp_t>(vector)[row_idx] =
+      FlatVector::GetDataMutable<timestamp_t>(vector)[row_idx] =
           value.GetValueUnsafe<timestamp_t>();
       return true;
     }
     break;
   case LogicalTypeId::TIMESTAMP_TZ:
     if (value_type == LogicalTypeId::TIMESTAMP_TZ) {
-      GetFlatVectorDataMutable<timestamp_tz_t>(vector)[row_idx] =
+      FlatVector::GetDataMutable<timestamp_tz_t>(vector)[row_idx] =
           value.GetValueUnsafe<timestamp_tz_t>();
       return true;
     }
@@ -129,7 +114,7 @@ bool TrySetFlatVectorValue(Vector &vector, idx_t row_idx, const Value &value,
   case LogicalTypeId::VARCHAR:
     if (value_type == LogicalTypeId::VARCHAR) {
       auto &text = StringValue::Get(value);
-      GetFlatVectorDataMutable<string_t>(vector)[row_idx] =
+      FlatVector::GetDataMutable<string_t>(vector)[row_idx] =
           StringVector::AddString(vector, text.data(), text.size());
       return true;
     }

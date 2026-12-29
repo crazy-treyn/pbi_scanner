@@ -11,12 +11,8 @@ concurrency:
 
 jobs:
   wasm-smoke:
-    name: smoke (${{ matrix.duckdb_platform }})
+    name: smoke (wasm_eh)
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        duckdb_platform: [wasm_eh, wasm_mvp]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -31,12 +27,12 @@ jobs:
           cache-dependency-path: test/wasm/package-lock.json
 
       - name: Setup Emscripten
-        uses: mymindstorm/setup-emsdk@v13
+        uses: emscripten-core/setup-emsdk@v16
         with:
-          version: 3.1.71
+          version: 6.0.9
 
       - name: Build WASM extension
-        run: make ${{ matrix.duckdb_platform }}
+        run: make wasm_eh
 
       - name: Install WASM smoke dependencies
         run: npm ci
@@ -47,15 +43,9 @@ jobs:
         working-directory: test/wasm
 
       - name: Run WASM smoke test
-        env:
-          PBI_WASM_EXTENSION_PATH: build/${{ matrix.duckdb_platform }}/extension/pbi_scanner/pbi_scanner.duckdb_extension.wasm
-          PBI_WASM_DUCKDB_PLATFORM: ${{ matrix.duckdb_platform }}
         run: node smoke.mjs
         working-directory: test/wasm
 
       - name: Run WASM sqllogictest
-        env:
-          PBI_WASM_EXTENSION_PATH: build/${{ matrix.duckdb_platform }}/extension/pbi_scanner/pbi_scanner.duckdb_extension.wasm
-          PBI_WASM_DUCKDB_PLATFORM: ${{ matrix.duckdb_platform }}
         run: node run_sqllogictest.mjs --test ../../wasm_sql/pbi_scanner_wasm.test
         working-directory: test/wasm

@@ -86,8 +86,6 @@ ORDER BY function_name;
 11	11
 11	11
 
-# Names follow unordered_map iteration on v1.5.6 and WithTypedKwargs order on DuckDB main.
-# Assert the pairs, sorted, so either order passes.
 query TTT
 SELECT function_name, name, type
 FROM (

@@ -43,7 +43,7 @@ When changing user-visible error text:
 
 `.github/workflows/wasm-smoke.yml` on every push/PR:
 
-1. Build `wasm_eh` or `wasm_mvp` (matrix leg)
+1. Build `wasm_eh`
 2. Run browser smoke
 3. Run browser sqllogictest against `pbi_scanner_wasm.test`
 
@@ -59,13 +59,7 @@ extension pipeline.
 
 ### `wasm_mvp`
 
-- Smoke success path only; negative error-message checks skipped
-- Sqllogictest skips `statement error` records — deliberate
-  `InvalidInputException` messages currently surface as DuckDB-Wasm MVP runtime
-  glue errors (`_setThrew is not defined`) instead of extension text
-
-Use `wasm_eh` for functional proof; keep `wasm_mvp` in CI as a compile/load
-regression leg.
+Compile only. DuckDB-Wasm for DuckDB 2.0.1 no longer ships an MVP worker.
 
 ### `wasm_threads`
 
@@ -80,9 +74,9 @@ uv run test/wasm/run_pbi_wasm_sqllogictest.py --build
 make test-pbi-wasm    # smoke + sqllogictest on wasm_eh (expects artifact already built)
 ```
 
-Prerequisites: Emscripten **3.1.71**, Node 20+, `npm ci` and Playwright Chromium
+Prerequisites: Emscripten **6.0.9**, Node 20+, `npm ci` and Playwright Chromium
 under `test/wasm/`. Pin `@duckdb/duckdb-wasm` to a release whose embedded DuckDB
-version matches the extension (currently **v1.5.6**).
+version matches the extension (currently **v2.0.1**).
 
 ## Sqllogictest Subset
 

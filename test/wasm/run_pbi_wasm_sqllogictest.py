@@ -11,14 +11,7 @@ DEFAULT_TEST = REPO_ROOT / "wasm_sql" / "pbi_scanner_wasm.test"
 
 
 def default_extension(platform: str) -> Path:
-    return (
-        REPO_ROOT
-        / "build"
-        / platform
-        / "extension"
-        / "pbi_scanner"
-        / "pbi_scanner.duckdb_extension.wasm"
-    )
+    return REPO_ROOT / "build" / platform / "extension" / "pbi_scanner" / "pbi_scanner.duckdb_extension.wasm"
 
 
 def run(command, cwd=REPO_ROOT, env=None):
@@ -27,9 +20,7 @@ def run(command, cwd=REPO_ROOT, env=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Run pbi_scanner sqllogictest files against DuckDB-Wasm in a browser"
-    )
+    parser = argparse.ArgumentParser(description="Run pbi_scanner sqllogictest files against DuckDB-Wasm in a browser")
     parser.add_argument(
         "--build",
         action="store_true",
@@ -37,7 +28,7 @@ def main():
     )
     parser.add_argument(
         "--platform",
-        choices=["wasm_eh", "wasm_mvp"],
+        choices=["wasm_eh"],
         default="wasm_eh",
         help="DuckDB WASM platform directory under build/",
     )

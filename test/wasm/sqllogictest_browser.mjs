@@ -28,25 +28,11 @@ export function sqllogictestBrowserModuleScript() {
       }
 
       async function createSession(config) {
-        const bundles = {
-          mvp: {
-            mainModule: "/duckdb/duckdb-mvp.wasm",
-            mainWorker: "/duckdb/duckdb-browser-mvp.worker.js",
-          },
-          eh: {
-            mainModule: "/duckdb/duckdb-eh.wasm",
-            mainWorker: "/duckdb/duckdb-browser-eh.worker.js",
-          },
-        };
-        const bundle = bundles[config.bundleKey];
-        if (!bundle) {
-          throw new Error("unknown DuckDB-Wasm bundle key: " + config.bundleKey);
-        }
-
+        const { bundle } = config;
         const logger = new duckdb.ConsoleLogger();
         const worker = new Worker(bundle.mainWorker);
         const db = new duckdb.AsyncDuckDB(logger, worker);
-        await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+        await db.instantiate(bundle.mainModule);
         await db.open({ allowUnsignedExtensions: true });
         const conn = await db.connect();
         return { db, conn, worker };
@@ -106,9 +92,6 @@ export function sqllogictestBrowserModuleScript() {
             return { status: "pass" };
           }
           if (record.mode === "error") {
-            if (config.skipStatementErrors) {
-              return { status: "skip", message: "statement error checks skipped for wasm_mvp" };
-            }
             try {
               await session.conn.query(record.sql);
               return { status: "fail", message: "expected statement error but query succeeded" };

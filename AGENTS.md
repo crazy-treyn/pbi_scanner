@@ -5,7 +5,7 @@
 - This repo builds a DuckDB C++ extension named `pbi_scanner` for querying Power BI Semantic Models through DAX/XMLA.
 - Normal edit surface: `src/`, `src/include/`, `test/sql/`, `test/wasm/`, `wasm_sql/`, `README.md`, `CMakeLists.txt`, and `extension_config.cmake`.
 - Treat `duckdb/` and `extension-ci-tools/` as pinned upstream/vendor trees; do not edit them unless the task explicitly requires it.
-- Current stable target is DuckDB `v1.5.6`; CI also has a forward-compatibility build against DuckDB `main`.
+- Current stable target is DuckDB `v2.0.1`; CI also has a forward-compatibility build against DuckDB `main`.
 
 ## Architecture Pointers
 
@@ -34,19 +34,15 @@
 
 - Build artifacts: `make wasm_eh` (primary) or `make wasm_mvp`; output under
   `build/<platform>/extension/pbi_scanner/pbi_scanner.duckdb_extension.wasm`.
-- Browser smoke test: `uv run test/wasm/run_pbi_wasm_smoke.py --build` (add
-  `--platform wasm_mvp` for the MVP artifact).
+- Browser smoke test: `uv run test/wasm/run_pbi_wasm_smoke.py --build`.
 - Browser sqllogictest: `uv run test/wasm/run_pbi_wasm_sqllogictest.py --build`
   (runs `wasm_sql/pbi_scanner_wasm.test` in Chromium via DuckDB-Wasm).
 - Convenience target (after `make wasm_eh`): `make test-pbi-wasm` runs smoke plus
   sqllogictest on `wasm_eh`.
-- CI runs `.github/workflows/wasm-smoke.yml` on `wasm_eh` and `wasm_mvp` for
-  every push and pull request (smoke plus `pbi_scanner_wasm.test`).
+- Run browser tests on `wasm_eh`. The DuckDB 2 base bundle uses `wasm_eh` and has no `wasm_mvp` runtime.
 - Architecture: [docs/wasm_testing_plan.md](docs/wasm_testing_plan.md); commands
   and limitations: [docs/wasm.md](docs/wasm.md).
 - Browser auth is `access_token` only.
-- On `wasm_mvp`, smoke negative checks and sqllogictest `statement error` records
-  are skipped (DuckDB-Wasm MVP runtime glue hides extension error messages).
 - On Windows, prefer WSL/Linux or CI for Emscripten builds; native Windows uses
   `scripts\dev-win.ps1` for release/unittest only.
 
@@ -86,7 +82,7 @@
 
 - Extension version lives in `extension_config.cmake` as numeric semver; GitHub tags/releases use `v` prefix.
 - For DuckDB version bumps, update together: `duckdb/` submodule, `extension-ci-tools/` submodule/ref, CI workflow refs and `duckdb_version`/`ci_tools_version`, Python `duckdb` pin in `pyproject.toml`, `uv.lock`, and README claims.
-- CI stable build uses `.github/workflows/MainDistributionPipeline.yml` with DuckDB/CI tools `v1.5.6`; keep `duckdb-next-build` on `main` as an early warning job.
+- CI stable build uses `.github/workflows/MainDistributionPipeline.yml` with CI tools `v2.0-cyanoptera`; keep `duckdb-next-build` on `main` as an early warning job.
 - Community publication is descriptor-only in `duckdb/community-extensions`; do not copy built binaries into this repo.
 - Community descriptor must use a pushed, validated commit SHA for `repo.ref`, not a dirty local state or unpushed branch.
 - Detailed release/community publication runbook: `docs/release_publication.md`.

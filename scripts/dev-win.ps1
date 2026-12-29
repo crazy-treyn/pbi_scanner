@@ -386,10 +386,13 @@ switch ($Command) {
 			-ExpectedTargetTriplet $vcpkg_triplet `
 			-ExpectedHostTriplet $vcpkg_triplet
 
+		$duckdb_commit = git -C (Join-Path $repo_root "duckdb") rev-parse HEAD
+		$duckdb_tag = if ($duckdb_commit -eq '8d78114e90a53823803660bf821f6073ac87da8c') { 'v2.0.1' } else { '' }
 		$configure_parts = @(
 			(Quote-ForCmd $cmake_path),
 			"-S", (Convert-ToCMakePath (Join-Path $repo_root "duckdb")),
 			"-B", $build_dir_cmake,
+			"-DOVERRIDE_GIT_DESCRIBE=$duckdb_tag",
 			"-DDUCKDB_EXTENSION_CONFIGS=$extension_config_path",
 			"-DCMAKE_BUILD_TYPE=Release",
 			"-DCMAKE_IGNORE_PATH=C:/msys64",

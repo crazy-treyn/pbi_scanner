@@ -11,9 +11,15 @@ readme = "README.md"
 license = { text = "MIT" }
 dependencies = []
 
+[tool.black]
+target-version = ["py310"]
+
+[tool.uv.dependency-groups]
+bench = { requires-python = ">=3.11" }
+
 [dependency-groups]
 bench = [
-	"duckdb==1.5.6",
+	"duckdb==2.0.1",
 	"pyarrow",
 	"polars"
 ]

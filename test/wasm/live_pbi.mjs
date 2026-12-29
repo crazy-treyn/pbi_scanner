@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { chromium } from "playwright";
+import { browserBundle } from "./browser_harness.mjs";
 
 const require = createRequire(import.meta.url);
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -57,17 +58,6 @@ function listen(server) {
   });
 }
 
-function bundleKeyForPlatform() {
-  const platform = process.env.PBI_WASM_DUCKDB_PLATFORM;
-  if (platform === "wasm_mvp") {
-    return "mvp";
-  }
-  if (platform === "wasm_eh" || !platform) {
-    return "eh";
-  }
-  throw new Error(`unsupported PBI_WASM_DUCKDB_PLATFORM: ${platform}`);
-}
-
 function normalizeValue(value) {
   if (value === null || value === undefined) {
     return null;
@@ -110,24 +100,6 @@ function redactAuth(value) {
   return `${scheme || "Authorization"} <redacted>`;
 }
 
-function patchDuckDbMvpWorker(source) {
-  if (!source.includes("_setThrew") || source.includes("function _setThrew(")) {
-    return source;
-  }
-  const marker = "Module._setTempRet0=_setTempRet0;";
-  const patch =
-    "var __pbiScannerThrew=0,__pbiScannerThrewValue=0;" +
-    "function _setThrew(threw,value){" +
-    "if(threw){if(!__pbiScannerThrew){__pbiScannerThrew=threw;__pbiScannerThrewValue=value;}}" +
-    "else{__pbiScannerThrew=0;__pbiScannerThrewValue=value;}" +
-    "}" +
-    "Module._setThrew=_setThrew;";
-  if (!source.includes(marker)) {
-    return patch + source;
-  }
-  return source.replace(marker, marker + patch);
-}
-
 async function startLiveServer() {
   const duckdbDist = dirname(require.resolve("@duckdb/duckdb-wasm"));
   const arrowDist = dirname(require.resolve("apache-arrow"));
@@ -163,25 +135,11 @@ async function startLiveServer() {
       ${normalizeValue.toString()}
 
       window.runLivePbi = async (config) => {
-        const bundles = {
-          mvp: {
-            mainModule: "/duckdb/duckdb-mvp.wasm",
-            mainWorker: "/duckdb/duckdb-browser-mvp.worker.js",
-          },
-          eh: {
-            mainModule: "/duckdb/duckdb-eh.wasm",
-            mainWorker: "/duckdb/duckdb-browser-eh.worker.js",
-          },
-        };
-        const bundle = bundles[config.bundleKey];
-        if (!bundle) {
-          throw new Error("unknown DuckDB-Wasm bundle key: " + config.bundleKey);
-        }
-
+        const { bundle } = config;
         const logger = new duckdb.ConsoleLogger();
         const worker = new Worker(bundle.mainWorker);
         const db = new duckdb.AsyncDuckDB(logger, worker);
-        await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+        await db.instantiate(bundle.mainModule);
         await db.open({ allowUnsignedExtensions: true });
         const conn = await db.connect();
 
@@ -311,11 +269,6 @@ async function startLiveServer() {
         return;
       }
       try {
-        if (url.pathname.endsWith("duckdb-browser-mvp.worker.js")) {
-          res.writeHead(200, corsHeaders({ "Content-Type": "text/javascript" }));
-          res.end(patchDuckDbMvpWorker(readFileSync(filePath, "utf8")));
-          return;
-        }
         res.writeHead(200, corsHeaders({ "Content-Type": contentType(filePath) }));
         res.end(readFileSync(filePath));
       } catch {
@@ -428,10 +381,9 @@ async function main() {
     `;
 
     const result = await page.evaluate(
-      ({ bundleKey, extensionRepository, sql }) =>
-        window.runLivePbi({ bundleKey, extensionRepository, sql }),
+      (config) => window.runLivePbi(config),
       {
-        bundleKey: bundleKeyForPlatform(),
+        bundle: browserBundle(),
         extensionRepository: server.url,
         sql,
       },

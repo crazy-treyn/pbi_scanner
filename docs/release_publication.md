@@ -4,7 +4,8 @@
 
 - Treat a DuckDB version bump as a coordinated change across submodules, CI, local helper tooling, docs, and validation evidence.
 - For a stable/current bump, update `duckdb/` to the target DuckDB release tag and `extension-ci-tools/` to the matching release branch or commit.
-- Current verified stable target: DuckDB `v1.5.6` with CI tools `v1.5.6`.
+- Current stable target: DuckDB `v2.0.1` with CI tools `v2.0-cyanoptera`.
+- Update the release SHA and version in `Makefile` and `scripts/dev-win.ps1`. Shallow checkouts may not have tags.
 - Update `.github/workflows/MainDistributionPipeline.yml` stable build and code-quality jobs so the reusable workflow ref, `duckdb_version`, and `ci_tools_version` all match the new stable release.
 - If `pyproject.toml` pins Python `duckdb` for local helper/benchmark tooling, bump it to the same release and regenerate `uv.lock` with `uv lock`.
 - Update `README.md` when the supported/current DuckDB release changes or when community publication instructions change.
@@ -27,8 +28,8 @@ make tidy-check
 
 ## Extension Version Bumps
 
-- Extension metadata uses numeric semver in `extension_config.cmake` (`EXTENSION_VERSION 0.0.6`).
-- GitHub tags/releases use a `v` prefix, for example `v0.0.5`.
+- Extension metadata uses numeric semver in `extension_config.cmake` (`EXTENSION_VERSION 0.1.0`).
+- GitHub tags/releases use a `v` prefix, for example `v0.1.0`.
 - Keep the community descriptor `extension.version` aligned with `extension_config.cmake`.
 - The community descriptor `repo.ref` must point at the validated release commit SHA from this repo.
 - Before publishing, confirm `extension.excluded_platforms` in the community

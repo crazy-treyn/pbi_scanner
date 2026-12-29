@@ -1,5 +1,5 @@
 import {
-  bundleKeyForPlatform,
+  browserBundle,
   startBrowserAssetServer,
   withBrowserPage,
 } from "./browser_harness.mjs";
@@ -21,25 +21,11 @@ const smokePageModuleScript = `
       }
 
       window.runPbiSmoke = async (config) => {
-        const bundles = {
-          mvp: {
-            mainModule: "/duckdb/duckdb-mvp.wasm",
-            mainWorker: "/duckdb/duckdb-browser-mvp.worker.js",
-          },
-          eh: {
-            mainModule: "/duckdb/duckdb-eh.wasm",
-            mainWorker: "/duckdb/duckdb-browser-eh.worker.js",
-          },
-        };
-        const bundle = bundles[config.bundleKey];
-        if (!bundle) {
-          throw new Error("unknown DuckDB-Wasm bundle key: " + config.bundleKey);
-        }
-
+        const { bundle } = config;
         const logger = new duckdb.ConsoleLogger();
         const worker = new Worker(bundle.mainWorker);
         const db = new duckdb.AsyncDuckDB(logger, worker);
-        await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+        await db.instantiate(bundle.mainModule);
         await db.open({ allowUnsignedExtensions: true });
         const conn = await db.connect();
 
@@ -77,61 +63,31 @@ const smokePageModuleScript = `
             throw new Error("unexpected dax_query result: " + JSON.stringify(rows));
           }
 
-          let negativeChecks = "skipped";
-          if (config.bundleKey === "eh") {
-            await expectQueryError(
-              conn,
-              \`
-                SELECT *
-                FROM dax_query(
-                  'Data Source=\${config.xmlaUrl};Initial Catalog=mock;',
-                  'EVALUATE ROW("probe_ok", 1)',
-                  auth_mode := 'azure_cli'
-                )
-              \`,
-              "azure_cli auth is not supported",
-              "azure_cli WASM auth rejection",
-            );
+          const direct = \`SELECT * FROM dax_query('Data Source=\${config.xmlaUrl};Initial Catalog=mock;',
+            'EVALUATE ROW("probe_ok", 1)',\`;
+          await expectQueryError(
+            conn,
+            direct + " auth_mode := 'azure_cli')",
+            "azure_cli auth is not supported",
+            "azure_cli WASM auth rejection",
+          );
+          await expectQueryError(
+            conn,
+            direct + \` auth_mode := 'service_principal', tenant_id := 'tenant',
+              client_id := 'client', client_secret := 'secret')\`,
+            "service_principal auth is not supported",
+            "service_principal WASM auth rejection",
+          );
+          await expectQueryError(
+            conn,
+            \`SELECT * FROM dax_query(
+              'Data Source=powerbi://api.powerbi.com/v1.0/myorg/Example%20Workspace;Initial Catalog=example;',
+              'EVALUATE ROW("probe_ok", 1)', auth_mode := 'access_token', access_token := 'mock-token')\`,
+            "powerbi:// locators are not supported directly in DuckDB-Wasm",
+            "powerbi:// WASM bind rejection",
+          );
 
-            await expectQueryError(
-              conn,
-              \`
-                SELECT *
-                FROM dax_query(
-                  'Data Source=\${config.xmlaUrl};Initial Catalog=mock;',
-                  'EVALUATE ROW("probe_ok", 1)',
-                  auth_mode := 'service_principal',
-                  tenant_id := 'tenant',
-                  client_id := 'client',
-                  client_secret := 'secret'
-                )
-              \`,
-              "service_principal auth is not supported",
-              "service_principal WASM auth rejection",
-            );
-
-            await expectQueryError(
-              conn,
-              \`
-                SELECT *
-                FROM dax_query(
-                  'Data Source=powerbi://api.powerbi.com/v1.0/myorg/Example%20Workspace;Initial Catalog=example;',
-                  'EVALUATE ROW("probe_ok", 1)',
-                  auth_mode := 'access_token',
-                  access_token := 'mock-token'
-                )
-              \`,
-              "powerbi:// locators are not supported directly in DuckDB-Wasm",
-              "powerbi:// WASM bind rejection",
-            );
-            negativeChecks = "passed";
-          }
-
-          return {
-            rows: rows.map((row) => ({ probe_ok: Number(row.probe_ok) })),
-            functions: names,
-            negativeChecks,
-          };
+          return rows.map((row) => ({ probe_ok: Number(row.probe_ok) }));
         } finally {
           await conn.close();
           await db.terminate();
@@ -150,10 +106,9 @@ async function main() {
     const smokeResult = await withBrowserPage(assetServer, async (page) => {
       await page.waitForFunction(() => typeof window.runPbiSmoke === "function");
       return page.evaluate(
-        ({ bundleKey, extensionRepository, xmlaUrl }) =>
-          window.runPbiSmoke({ bundleKey, extensionRepository, xmlaUrl }),
+        (config) => window.runPbiSmoke(config),
         {
-          bundleKey: bundleKeyForPlatform(),
+          bundle: browserBundle(),
           extensionRepository: assetServer.url,
           xmlaUrl: `${assetServer.url}/xmla`,
         },
@@ -165,9 +120,7 @@ async function main() {
     }
 
     console.log(
-      `pbi_scanner WASM browser smoke test passed (duckdb bundle=${bundleKeyForPlatform()}, platform=${
-        process.env.PBI_WASM_DUCKDB_PLATFORM || "wasm_eh"
-      }, rows=${JSON.stringify(smokeResult.rows)}, negative_checks=${smokeResult.negativeChecks})`,
+      `pbi_scanner WASM browser smoke test passed (wasm_eh, rows=${JSON.stringify(smokeResult)})`,
     );
   } finally {
     if (assetServer.extensionRequests.length) {

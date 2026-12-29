@@ -389,7 +389,7 @@ TEST_CASE("Resolve normalize dax column names setting", "[dax_column_names]") {
   Connection con(db);
   auto &context = *con.context;
 
-  named_parameter_map_t empty;
+  named_argument_map_t empty;
   REQUIRE(!ResolveNormalizeDaxColumnNames(context, empty));
 
   auto set_on_result = con.Query("SET normalize_dax_column_names = true");
@@ -400,11 +400,11 @@ TEST_CASE("Resolve normalize dax column names setting", "[dax_column_names]") {
   REQUIRE(!set_off_result->HasError());
   REQUIRE(!ResolveNormalizeDaxColumnNames(context, empty));
 
-  named_parameter_map_t override_on;
+  named_argument_map_t override_on;
   override_on["normalize_dax_column_names"] = Value::BOOLEAN(true);
   REQUIRE(ResolveNormalizeDaxColumnNames(context, override_on));
 
-  named_parameter_map_t override_off;
+  named_argument_map_t override_off;
   override_off["normalize_dax_column_names"] = Value::BOOLEAN(false);
   REQUIRE(!ResolveNormalizeDaxColumnNames(context, override_off));
 }

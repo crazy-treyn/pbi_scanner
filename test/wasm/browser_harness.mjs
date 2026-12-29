@@ -34,15 +34,15 @@ export function getExtensionPath() {
   );
 }
 
-export function bundleKeyForPlatform() {
+export function browserBundle() {
   const platform = process.env.PBI_WASM_DUCKDB_PLATFORM;
-  if (platform === "wasm_mvp") {
-    return "mvp";
+  if (platform && platform !== "wasm_eh") {
+    throw new Error(`unsupported PBI_WASM_DUCKDB_PLATFORM: ${platform}`);
   }
-  if (platform === "wasm_eh" || !platform) {
-    return "eh";
-  }
-  throw new Error(`unsupported PBI_WASM_DUCKDB_PLATFORM: ${platform}`);
+  return {
+    mainModule: "/duckdb/duckdb-base.wasm",
+    mainWorker: "/duckdb/duckdb-browser-base.worker.js",
+  };
 }
 
 export function corsHeaders(extra = {}) {
@@ -79,24 +79,6 @@ function listen(server) {
       resolveListen(server.address().port);
     });
   });
-}
-
-export function patchDuckDbMvpWorker(source) {
-  if (!source.includes("_setThrew") || source.includes("function _setThrew(")) {
-    return source;
-  }
-  const marker = "Module._setTempRet0=_setTempRet0;";
-  const patch =
-    "var __pbiScannerThrew=0,__pbiScannerThrewValue=0;" +
-    "function _setThrew(threw,value){" +
-    "if(threw){if(!__pbiScannerThrew){__pbiScannerThrew=threw;__pbiScannerThrewValue=value;}}" +
-    "else{__pbiScannerThrew=0;__pbiScannerThrewValue=value;}" +
-    "}" +
-    "Module._setThrew=_setThrew;";
-  if (!source.includes(marker)) {
-    return patch + source;
-  }
-  return source.replace(marker, marker + patch);
 }
 
 export async function startBrowserAssetServer({ pageTitle, pageModuleScript }) {
@@ -179,11 +161,6 @@ ${pageModuleScript}
         return;
       }
       try {
-        if (url.pathname.endsWith("duckdb-browser-mvp.worker.js")) {
-          res.writeHead(200, corsHeaders({ "Content-Type": "text/javascript" }));
-          res.end(patchDuckDbMvpWorker(readFileSync(filePath, "utf8")));
-          return;
-        }
         res.writeHead(200, corsHeaders({ "Content-Type": contentType(filePath) }));
         res.end(readFileSync(filePath));
       } catch {

@@ -4,31 +4,11 @@ EXT_NAME=pbi_scanner
 EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 export PATH := ${PROJ_DIR}.venv/bin:${PATH}
 
-# DuckDB v1.5.3 fmt uses stdext::checked_array_iterator, removed in VS 2026.
-ifeq ($(DUCKDB_PLATFORM),windows_amd64)
-.PHONY: patch-fmt-vs2026
-patch-fmt-vs2026:
-	python $(PROJ_DIR)scripts/patch_fmt_vs2026.py $(FMT_FORMAT_H)
-else ifeq ($(DUCKDB_PLATFORM),windows_arm64)
-.PHONY: patch-fmt-vs2026
-patch-fmt-vs2026:
-	python $(PROJ_DIR)scripts/patch_fmt_vs2026.py $(FMT_FORMAT_H)
-endif
-
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
-FMT_FORMAT_H := $(DUCKDB_SRCDIR)/third_party/fmt/include/fmt/format.h
-
-ifeq ($(DUCKDB_PLATFORM),windows_amd64)
-release: patch-fmt-vs2026
-debug: patch-fmt-vs2026
-reldebug: patch-fmt-vs2026
-relassert: patch-fmt-vs2026
-else ifeq ($(DUCKDB_PLATFORM),windows_arm64)
-release: patch-fmt-vs2026
-debug: patch-fmt-vs2026
-reldebug: patch-fmt-vs2026
-relassert: patch-fmt-vs2026
+# Shallow submodules may lack tags. Only stamp the release commit.
+ifeq ($(shell git -C "$(DUCKDB_SRCDIR)" rev-parse HEAD),8d78114e90a53823803660bf821f6073ac87da8c)
+OVERRIDE_GIT_DESCRIBE ?= v2.0.1
 endif
 
 .PHONY: pbi_scanner_unit_tests test-pbi-offline test-pbi-wasm
@@ -37,25 +17,13 @@ endif
 pbi_scanner_unit_tests:
 	./$(or $(BUILD_DIR),build/release)/pbi_scanner_unit_tests
 
-# CI runs `make test_release`, which resolves to test_release_internal from
-# extension-ci-tools/makefiles/duckdb_extension.Makefile. We shadow those
-# *_internal targets here to append Catch tests after the DuckDB unittest sweep.
-# Keep the unittest invocation in sync with upstream when bumping extension-ci-tools.
-define RUN_PBI_EXTENSION_UNIT_TESTS
-$(MAKE) pbi_scanner_unit_tests BUILD_DIR=build/$(1)
-endef
-
-test_release_internal:
-	./build/release/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
-	$(call RUN_PBI_EXTENSION_UNIT_TESTS,release)
-
-test_debug_internal:
-	./build/debug/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
-	$(call RUN_PBI_EXTENSION_UNIT_TESTS,debug)
-
-test_reldebug_internal:
-	./build/reldebug/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
-	$(call RUN_PBI_EXTENSION_UNIT_TESTS,reldebug)
+# Keep the upstream SQL runner and run Catch for each native build type.
+ifneq ($(SKIP_TESTS),1)
+test_release: BUILD_DIR = build/release
+test_debug: BUILD_DIR = build/debug
+test_reldebug: BUILD_DIR = build/reldebug
+test_release test_debug test_reldebug: pbi_scanner_unit_tests
+endif
 
 test-pbi-offline: pbi_scanner_unit_tests
 	./build/release/test/unittest "test/sql/pbi_scanner.test"

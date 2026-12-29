@@ -285,7 +285,7 @@ private:
             first_row_logged = true;
           }
           if (current_chunk_size >= STANDARD_VECTOR_SIZE) {
-            current_chunk->SetCardinality(current_chunk_size);
+            current_chunk->SetChildCardinality(current_chunk_size);
             current_chunk_size = 0;
             if (!EnqueueChunk(std::move(current_chunk))) {
               return false;
@@ -314,7 +314,7 @@ private:
         });
 
         if (current_chunk_size > 0) {
-          current_chunk->SetCardinality(current_chunk_size);
+          current_chunk->SetChildCardinality(current_chunk_size);
           if (!EnqueueChunk(std::move(current_chunk))) {
             return;
           }
@@ -414,7 +414,7 @@ private:
 
 static string
 ResolveEffectiveUserName(const PowerBIConnectionConfig &config,
-                         const named_parameter_map_t &named_parameters) {
+                         const named_argument_map_t &named_parameters) {
   auto value =
       GetOptionalNamedParameter(named_parameters, "effective_user_name");
   if (!value.empty()) {
@@ -424,7 +424,7 @@ ResolveEffectiveUserName(const PowerBIConnectionConfig &config,
 }
 
 static int64_t ResolveTimeoutMs(const PowerBIConnectionConfig &config,
-                                const named_parameter_map_t &named_parameters) {
+                                const named_argument_map_t &named_parameters) {
   if (HasNonNullNamedParameter(named_parameters, "timeout_ms")) {
     auto entry = named_parameters.find("timeout_ms");
     auto timeout_ms = entry->second.GetValue<int64_t>();
@@ -440,7 +440,7 @@ static int64_t ResolveTimeoutMs(const PowerBIConnectionConfig &config,
 }
 
 static int64_t
-ResolveSchemaProbeRows(const named_parameter_map_t &named_parameters) {
+ResolveSchemaProbeRows(const named_argument_map_t &named_parameters) {
   if (HasNonNullNamedParameter(named_parameters, "schema_probe_rows")) {
     auto entry = named_parameters.find("schema_probe_rows");
     auto row_limit = entry->second.GetValue<int64_t>();
@@ -465,7 +465,6 @@ ResolveSchemaProbeRows(const named_parameter_map_t &named_parameters) {
 }
 
 static void RegisterCommonDaxNamedParameters(TableFunction &function) {
-#ifdef PBI_DUCKDB_MAIN_SIGNATURES
   function.GetSignature().WithTypedKwargs("options", [](TypedKwargs &kwargs) {
     kwargs.Add("auth_mode", LogicalType::VARCHAR);
     kwargs.Add("access_token", LogicalType::VARCHAR);
@@ -478,19 +477,6 @@ static void RegisterCommonDaxNamedParameters(TableFunction &function) {
     kwargs.Add("schema_probe_rows", LogicalType::BIGINT);
     kwargs.Add("normalize_dax_column_names", LogicalType::BOOLEAN);
   });
-#else
-  function.named_parameters["auth_mode"] = LogicalType::VARCHAR;
-  function.named_parameters["access_token"] = LogicalType::VARCHAR;
-  function.named_parameters["secret_name"] = LogicalType::VARCHAR;
-  function.named_parameters["tenant_id"] = LogicalType::VARCHAR;
-  function.named_parameters["client_id"] = LogicalType::VARCHAR;
-  function.named_parameters["client_secret"] = LogicalType::VARCHAR;
-  function.named_parameters["effective_user_name"] = LogicalType::VARCHAR;
-  function.named_parameters["timeout_ms"] = LogicalType::BIGINT;
-  function.named_parameters["schema_probe_rows"] = LogicalType::BIGINT;
-  function.named_parameters["normalize_dax_column_names"] =
-      LogicalType::BOOLEAN;
-#endif
 }
 
 static bool IsMwcXmlaUnauthorized(const string &xmla_auth_scheme,
@@ -579,7 +565,7 @@ static bool TryRecoverFromProbeFailure(
 
 static unique_ptr<DaxQueryBindData>
 BindDaxSource(ClientContext &context, PowerBIConnectionConfig config,
-              string dax_text, const named_parameter_map_t &named_parameters) {
+              string dax_text, const named_argument_map_t &named_parameters) {
   if (config.desktop_port) {
     Value allowed;
     if (!context.TryGetCurrentSetting("enable_external_access", allowed) ||
@@ -727,18 +713,13 @@ BindDaxSource(ClientContext &context, PowerBIConnectionConfig config,
 static unique_ptr<FunctionData> DaxQueryBind(ClientContext &context,
                                              TableFunctionBindInput &input,
                                              vector<LogicalType> &return_types,
-#ifdef PBI_DUCKDB_MAIN_SIGNATURES
                                              vector<Identifier> &names) {
-#else
-                                             vector<string> &names) {
-#endif
   auto connection_string = input.inputs[0].GetValue<string>();
   auto dax_text = input.table_function.GetExtraInfo();
   if (dax_text.empty()) {
     dax_text = input.inputs[1].GetValue<string>();
   }
-  auto named_parameters =
-      pbi_compat::CopyBindNamedParameters(input.named_parameters);
+  const auto &named_parameters = input.named_parameters;
 
   auto config = ParsePowerBIConnectionString(connection_string);
   if (PbiIsBrowserPlatform() && !config.is_direct_xmla) {
@@ -768,11 +749,7 @@ static unique_ptr<FunctionData> DaxQueryBind(ClientContext &context,
   auto formatted_names = FormatDaxColumnNamesForDuckDB(
       raw_column_names, normalize_dax_column_names);
   for (auto &name : formatted_names) {
-#ifdef PBI_DUCKDB_MAIN_SIGNATURES
-    names.push_back(Identifier(std::move(name)));
-#else
-    names.push_back(std::move(name));
-#endif
+    names.emplace_back(std::move(name));
   }
 
   return data;
@@ -797,7 +774,7 @@ static void DaxQueryExecute(ClientContext &context, TableFunctionInput &input,
   if (state.PopChunk(chunk, context)) {
     output.Move(*chunk);
   } else {
-    output.SetCardinality(0);
+    output.SetChildCardinality(0);
   }
 }
 
@@ -806,14 +783,9 @@ TableFunction CreateDaxQueryFunction() {
                          {LogicalType::VARCHAR, LogicalType::VARCHAR},
                          DaxQueryExecute, DaxQueryBind, DaxQueryInit);
   RegisterCommonDaxNamedParameters(function);
-#ifdef PBI_DUCKDB_MAIN_SIGNATURES
-  // duckdb_functions() on DuckDB main prefers signature names over
-  // FunctionDescription.parameter_names. Positional-only names stay
-  // call-by-position; they only replace col0/col1 in the catalog.
   auto &signature = function.GetSignature();
   signature.GetParameter(0).SetName(Identifier("connection_string"));
   signature.GetParameter(1).SetName(Identifier("dax_text"));
-#endif
   return function;
 }
 
@@ -823,10 +795,8 @@ static TableFunction CreateFixedDaxFunction(const string &name,
                          DaxQueryBind, DaxQueryInit);
   function.extra_info = dax_text;
   RegisterCommonDaxNamedParameters(function);
-#ifdef PBI_DUCKDB_MAIN_SIGNATURES
   function.GetSignature().GetParameter(0).SetName(
       Identifier("connection_string"));
-#endif
   return function;
 }
 

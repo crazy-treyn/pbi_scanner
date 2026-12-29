@@ -12,7 +12,7 @@ struct PowerBIConnectionConfig;
 string
 ResolvePowerBIAccessToken(ClientContext &context,
                           const PowerBIConnectionConfig &connection_config,
-                          const named_parameter_map_t &named_parameters);
+                          const named_argument_map_t &named_parameters);
 
 string TestServicePrincipalAuthErrorMessage(const string &test_case);
 
