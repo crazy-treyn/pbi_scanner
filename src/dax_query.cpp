@@ -17,6 +17,9 @@
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/vector.hpp"
+#if __has_include("duckdb/function/table_function_input.hpp")
+#include "duckdb/function/table_function_input.hpp"
+#endif
 #include "duckdb/main/client_context.hpp"
 
 #include <atomic>
