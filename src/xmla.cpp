@@ -1,11 +1,14 @@
 #include "xmla.hpp"
 #include "pbi_platform.hpp"
 #include "pbi_scanner_util.hpp"
+#include "vector_writer.hpp"
+#include "xmla_binxml.hpp"
 #include "xmla_transport.hpp"
 #include "xmla_util.hpp"
 #include "xmla_value.hpp"
 #include "xpress.hpp"
 
+#include "duckdb/common/allocator.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -252,8 +255,22 @@ public:
     if (stopped_early) {
       return false;
     }
-    XmlFrame frame{ExtractLocalName(name), std::move(attributes),
-                   std::string()};
+    auto local_name = ExtractLocalName(name);
+    if (StringUtil::CIEquals(local_name, "Session")) {
+      auto sid = GetAttribute(attributes, "SessionId");
+      if (!sid.empty()) {
+        session_id = sid;
+      }
+    }
+    if (local_name == "row" && inside_schema == 0) {
+      current_row.clear();
+      if (schema_emitted && !columns.empty()) {
+        current_row_dense.assign(columns.size(), Value(nullptr));
+      } else {
+        current_row_dense.clear();
+      }
+    }
+    XmlFrame frame{std::move(local_name), std::move(attributes), std::string()};
     ProcessCompletedElement(frame,
                             stack.empty() ? std::string() : stack.back().name);
     return !stopped_early;
@@ -369,6 +386,8 @@ public:
   }
 
   const std::string &Excerpt() const { return excerpt; }
+
+  const std::string &SessionId() const { return session_id; }
 
 private:
   void CompactPending() {
@@ -748,6 +767,16 @@ private:
   }
 
   void HandleStartTag(const XmlTag &tag) {
+    static constexpr idx_t MAX_XML_NESTING_DEPTH = 256;
+    if (stack.size() >= MAX_XML_NESTING_DEPTH) {
+      throw IOException("XMLA XML nesting depth exceeded limit");
+    }
+    if (StringUtil::CIEquals(tag.name, "Session")) {
+      auto sid = GetAttribute(tag.attributes, "SessionId");
+      if (!sid.empty()) {
+        session_id = sid;
+      }
+    }
     if (tag.name == "schema") {
       inside_schema++;
     }
@@ -795,6 +824,7 @@ private:
   std::string excerpt;
   std::string fault_code;
   std::string fault_message;
+  std::string session_id;
   std::vector<XmlFrame> stack;
   std::vector<XmlaColumn> columns;
   std::vector<bool> untyped_explicit_columns;
@@ -1213,6 +1243,15 @@ private:
   }
 
   void ParseStartElement(uint8_t token) {
+    static constexpr idx_t MAX_BINXML_NESTING_DEPTH = 128;
+    if (nesting_depth >= MAX_BINXML_NESTING_DEPTH) {
+      Fail("element nesting depth exceeded limit");
+    }
+    struct DepthGuard {
+      idx_t &depth;
+      explicit DepthGuard(idx_t &d) : depth(d) { depth++; }
+      ~DepthGuard() { depth--; }
+    } depth_guard(nesting_depth);
     auto has_attributes = HasMore(token);
     idx_t dependency_id = 0xFFFF;
     if (template_definition) {
@@ -1292,6 +1331,9 @@ private:
     offset = template_end;
 
     auto value_count = ReadUInt32();
+    if (value_count > (size - offset) / 4) {
+      Fail("template value count exceeded payload size");
+    }
     struct ValueSpecEntry {
       uint16_t byte_length;
       uint8_t type;
@@ -1367,6 +1409,7 @@ private:
   const_data_ptr_t data;
   idx_t size;
   idx_t offset = 0;
+  idx_t nesting_depth = 0;
   XmlaStreamParser &sink;
   const std::vector<BinXmlSubstitution> *substitutions;
   bool template_definition;
@@ -1376,7 +1419,10 @@ class SsasBinaryXmlParser {
 public:
   SsasBinaryXmlParser(const_data_ptr_t data_p, idx_t size_p,
                       XmlaStreamParser &sink_p)
-      : data(data_p), size(size_p), sink(sink_p) {}
+      : data(data_p), size(size_p), sink(sink_p) {
+    auto *value = std::getenv("PBI_SCANNER_DEBUG_SSAS_MEASURES");
+    debug_measures_enabled = value && *value;
+  }
 
   void ParseDocument() {
     if (PeekByte() == 0xDF) {
@@ -1413,10 +1459,7 @@ private:
     std::string uri;
   };
 
-  static bool DebugSsasMeasuresEnabled() {
-    auto *value = std::getenv("PBI_SCANNER_DEBUG_SSAS_MEASURES");
-    return value && *value;
-  }
+  bool DebugSsasMeasuresEnabled() const { return debug_measures_enabled; }
 
   [[noreturn]] void Fail(const char *message) const {
     throw IOException("SSAS binary XML %s at offset %llu", message,
@@ -1976,6 +2019,7 @@ private:
   std::vector<ExpandedName> names;
   std::unordered_map<uint32_t, ExpandedName> names_by_id;
   idx_t measure_trace_count = 0;
+  bool debug_measures_enabled = false;
   bool pending_start = false;
   std::string pending_name;
   std::string last_started_name;
@@ -2141,17 +2185,13 @@ private:
         stopped_early = true;
         return;
       }
-      auto checkpoint =
-          streaming && size - offset < STREAMING_CHECKPOINT_THRESHOLD;
+      auto checkpoint = streaming;
       auto state = checkpoint ? CaptureState() : ParserState();
       try {
         ParseRecord();
       } catch (const NeedMoreInputException &) {
         if (!streaming || final) {
           Fail("payload ended unexpectedly");
-        }
-        if (!checkpoint) {
-          Fail("streaming record exceeded checkpoint window");
         }
         RestoreState(state);
         return;
@@ -2995,8 +3035,175 @@ private:
   std::string owned_data;
 };
 
-static HttpHeaders XmlaHeaders(const XmlaRequest &request,
-                               XmlaTransportMode transport_mode) {
+struct XmlaSessionState {
+  std::string session_id;
+  std::string routing_hint;
+  std::string workload_moniker;
+  std::chrono::steady_clock::time_point last_used;
+};
+
+struct XmlaRoutingHints {
+  std::string routing_hint;
+  std::string workload_moniker;
+  std::chrono::steady_clock::time_point last_used;
+};
+
+static constexpr int64_t XMLA_SESSION_IDLE_TTL_SECONDS = 10 * 60;
+static constexpr idx_t XMLA_SESSION_MAX_PER_KEY = 16;
+
+std::mutex xmla_session_pool_lock;
+std::unordered_map<std::string, std::deque<XmlaSessionState>> xmla_session_pool;
+std::unordered_map<std::string, XmlaRoutingHints> xmla_routing_cache;
+
+static bool XmlaSessionPoolingDisabled() {
+  auto *value = std::getenv("PBI_SCANNER_DISABLE_XMLA_SESSIONS");
+  if (!value || !*value) {
+    return false;
+  }
+  auto normalized = StringUtil::Lower(Trimmed(value));
+  return normalized == "1" || normalized == "true" || normalized == "yes" ||
+         normalized == "on";
+}
+
+static std::string HashSecretForPoolKey(const std::string &secret) {
+  if (secret.empty()) {
+    return "0";
+  }
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL;
+  for (unsigned char c : secret) {
+    h1 ^= c;
+    h1 *= 1099511628211ULL;
+    h2 ^= static_cast<uint64_t>(c) + 0x9E3779B9ULL + (h2 << 6) + (h2 >> 2);
+  }
+  char buf[33];
+  std::snprintf(buf, sizeof(buf), "%016llx%016llx",
+                static_cast<unsigned long long>(h1),
+                static_cast<unsigned long long>(h2));
+  return std::string(buf);
+}
+
+static void AppendLengthPrefixedKeyPart(std::string &out,
+                                        const std::string &part) {
+  out += std::to_string(part.size());
+  out.push_back(':');
+  out += part;
+  out.push_back(';');
+}
+
+static std::string XmlaSessionPoolKey(const XmlaRequest &request) {
+  std::string key;
+  key.reserve(request.url.size() + request.catalog.size() + 128);
+  AppendLengthPrefixedKeyPart(key, request.url);
+  AppendLengthPrefixedKeyPart(key, request.catalog);
+  AppendLengthPrefixedKeyPart(key, request.xmla_server);
+  AppendLengthPrefixedKeyPart(key, request.xmla_workspace_id);
+  AppendLengthPrefixedKeyPart(key, request.auth_scheme);
+  AppendLengthPrefixedKeyPart(key, Trimmed(request.effective_user_name));
+  AppendLengthPrefixedKeyPart(key, request.read_only ? "ro" : "rw");
+  AppendLengthPrefixedKeyPart(key, HashSecretForPoolKey(request.access_token));
+  return key;
+}
+
+static XmlaSessionState AcquireXmlaSession(const XmlaRequest &request) {
+  XmlaSessionState state;
+  if (XmlaSessionPoolingDisabled() || request.xmla_server.empty()) {
+    return state;
+  }
+  auto key = XmlaSessionPoolKey(request);
+  auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> guard(xmla_session_pool_lock);
+  auto it = xmla_session_pool.find(key);
+  if (it != xmla_session_pool.end()) {
+    auto &queue = it->second;
+    while (!queue.empty()) {
+      auto candidate = std::move(queue.back());
+      queue.pop_back();
+      auto idle = std::chrono::duration_cast<std::chrono::seconds>(
+                      now - candidate.last_used)
+                      .count();
+      if (idle <= XMLA_SESSION_IDLE_TTL_SECONDS &&
+          !candidate.session_id.empty()) {
+        if (queue.empty()) {
+          xmla_session_pool.erase(it);
+        }
+        return candidate;
+      }
+    }
+    xmla_session_pool.erase(it);
+  }
+  // Seed routing hint even for a fresh/parallel session so we skip gateway
+  // re-routing on the very first request.
+  auto hint_it = xmla_routing_cache.find(key);
+  if (hint_it != xmla_routing_cache.end()) {
+    auto idle = std::chrono::duration_cast<std::chrono::seconds>(
+                    now - hint_it->second.last_used)
+                    .count();
+    if (idle <= XMLA_SESSION_IDLE_TTL_SECONDS) {
+      state.routing_hint = hint_it->second.routing_hint;
+      state.workload_moniker = hint_it->second.workload_moniker;
+    } else {
+      xmla_routing_cache.erase(hint_it);
+    }
+  }
+  return state;
+}
+
+static void ReleaseXmlaSession(const XmlaRequest &request,
+                               XmlaSessionState state, bool reusable) {
+  if (XmlaSessionPoolingDisabled() || request.xmla_server.empty()) {
+    return;
+  }
+  if (!reusable) {
+    return;
+  }
+  auto key = XmlaSessionPoolKey(request);
+  auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> guard(xmla_session_pool_lock);
+  if (!state.routing_hint.empty() || !state.workload_moniker.empty()) {
+    xmla_routing_cache[key] =
+        XmlaRoutingHints{state.routing_hint, state.workload_moniker, now};
+  }
+  if (state.session_id.empty()) {
+    return;
+  }
+  state.last_used = now;
+  auto &queue = xmla_session_pool[key];
+  if (queue.size() >= XMLA_SESSION_MAX_PER_KEY) {
+    queue.pop_front();
+  }
+  queue.push_back(std::move(state));
+}
+
+static void UpdateSessionFromResponse(const HttpResponse &response,
+                                      const std::string &parsed_session_id,
+                                      XmlaSessionState &state) {
+  auto hint = response.GetHeader("x-ms-routing-hint");
+  if (!hint.empty()) {
+    state.routing_hint = std::move(hint);
+  }
+  auto moniker = response.GetHeader("x-ms-workload-resource-moniker");
+  if (!moniker.empty()) {
+    state.workload_moniker = std::move(moniker);
+  }
+  if (!parsed_session_id.empty()) {
+    state.session_id = parsed_session_id;
+  }
+}
+
+static bool IsSessionInvalidFault(const std::string &fault_message) {
+  auto lower = StringUtil::Lower(fault_message);
+  return lower.find("session") != std::string::npos &&
+         (lower.find("not found") != std::string::npos ||
+          lower.find("cannot be found") != std::string::npos ||
+          lower.find("expired") != std::string::npos ||
+          lower.find("invalid") != std::string::npos ||
+          lower.find("does not exist") != std::string::npos);
+}
+
+static HttpHeaders
+XmlaHeaders(const XmlaRequest &request, XmlaTransportMode transport_mode,
+            const XmlaSessionState *session_state = nullptr) {
   // ADOMD.NET / DAX Studio also negotiate SOAP ProtocolCapabilities sx (binary
   // XML) and xpress (compression) per MS docs; that changes the response wire
   // format. Prefer sx+xpress by default because it has the smallest observed
@@ -3019,9 +3226,25 @@ static HttpHeaders XmlaHeaders(const XmlaRequest &request,
     headers.emplace_back("x-ms-xmlaintendedusage", "0");
     headers.emplace_back("x-ms-xmlatransientmodelmode", "0");
     headers.emplace_back("x-ms-xmladedicatedconnection", "0");
+    headers.emplace_back("x-ms-xmlaclienttraits", "1");
+    if (request.read_only) {
+      headers.emplace_back("x-ms-xmlareadonly", "1");
+    }
     headers.emplace_back("x-ms-xmlaapp-general-info",
                          "Host=Other,AadClient=MSAL,CacheUsed=1,ConStrId=1,"
-                         "sspropInitApp=pbi_scanner");
+                         "PbipExternal=true,sspropInitApp=pbi_scanner");
+    if (session_state) {
+      if (!session_state->routing_hint.empty()) {
+        headers.emplace_back("x-ms-routing-hint", session_state->routing_hint);
+      }
+      if (!session_state->workload_moniker.empty()) {
+        headers.emplace_back("x-ms-workload-resource-moniker",
+                             session_state->workload_moniker);
+      }
+      if (!session_state->session_id.empty()) {
+        headers.emplace_back("x-ms-xmlasession-id", session_state->session_id);
+      }
+    }
   }
   if (request.auth_scheme == "Bearer" && !request.xmla_workspace_id.empty()) {
     headers.emplace_back("x-ms-xmlaworkspaceobjectid",
@@ -3388,13 +3611,25 @@ static void ValidateHttpResponse(const HttpResponse &response,
 static std::string BuildXmlaExecuteEnvelopeForTransport(
     const std::string &catalog, const std::string &statement,
     const std::string &effective_user_name, XmlaTransportMode transport_mode,
-    bool include_schema) {
+    bool include_schema, bool begin_session = false,
+    const std::string &session_id = std::string()) {
   std::string envelope;
   envelope.reserve(catalog.size() + statement.size() +
-                   effective_user_name.size() + 512);
+                   effective_user_name.size() + 640);
   envelope += "<?xml version=\"1.0\" encoding=\"utf-8\"?>";
   envelope += "<Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\">";
-  envelope += "<Header><Version "
+  envelope += "<Header>";
+  if (begin_session) {
+    envelope +=
+        "<BeginSession xmlns=\"urn:schemas-microsoft-com:xml-analysis\" "
+        "mustUnderstand=\"1\"/>";
+  } else if (!session_id.empty()) {
+    envelope += "<Session xmlns=\"urn:schemas-microsoft-com:xml-analysis\" "
+                "SessionId=\"";
+    envelope += EscapeXML(session_id);
+    envelope += "\"/>";
+  }
+  envelope += "<Version "
               "xmlns=\"http://schemas.microsoft.com/analysisservices/2003/"
               "engine/2\" Sequence=\"926\" />";
   AppendProtocolCapabilities(envelope, transport_mode);
@@ -3537,39 +3772,665 @@ XmlaExecutor::XmlaExecutor(int64_t timeout_ms_p,
 std::vector<XmlaColumn> XmlaExecutor::ProbeSchema(const XmlaRequest &request) {
   auto transport_mode = ResolveXmlaTransportMode();
   auto schema_transport_mode = SchemaProbeTransportMode(transport_mode);
-  auto envelope = BuildXmlaExecuteEnvelopeForTransport(
-      request.catalog, request.statement, request.effective_user_name,
-      schema_transport_mode, true);
-  auto buffer_response = schema_transport_mode != XmlaTransportMode::PLAIN;
-  std::string buffered_response;
-  std::vector<XmlaColumn> schema;
-  XmlaStreamParser parser(
-      true, [&](const std::vector<XmlaColumn> &columns) { schema = columns; },
-      nullptr);
-  auto response = http->PostStream(
-      request.url, XmlaHeaders(request, schema_transport_mode), envelope,
-      "text/xml",
-      [&](const_data_ptr_t data, idx_t data_length) {
-        if (buffer_response) {
-          buffered_response.append(reinterpret_cast<const char *>(data),
-                                   data_length);
+  auto use_sessions =
+      !XmlaSessionPoolingDisabled() && !request.xmla_server.empty();
+
+  for (int attempt = 0; attempt < 2; attempt++) {
+    auto session_state = AcquireXmlaSession(request);
+    bool begin_session = use_sessions && session_state.session_id.empty();
+    auto envelope = BuildXmlaExecuteEnvelopeForTransport(
+        request.catalog, request.statement, request.effective_user_name,
+        schema_transport_mode, true, begin_session, session_state.session_id);
+    std::vector<XmlaColumn> schema;
+    std::string raw_excerpt;
+    std::string stream_error;
+    std::string discovered_session_id;
+    std::string fault_message;
+    bool stopped_early = false;
+    bool decoded_response = false;
+
+    enum class WireKind : uint8_t {
+      UNKNOWN,
+      PLAIN_XML,
+      RAW_BINXML,
+      XPRESS_WRAP
+    };
+    enum class InnerKind : uint8_t { UNKNOWN, TEXT_XML, BINXML };
+    WireKind wire_kind = WireKind::UNKNOWN;
+    InnerKind inner_kind = InnerKind::UNKNOWN;
+    std::string probe_prefix;
+    std::string inner_prefix;
+    XpressLz77FrameStream xpress_stream;
+    XmlaStreamParser xml_parser(
+        true, [&](const std::vector<XmlaColumn> &cols) { schema = cols; },
+        nullptr);
+    MsBinXmlDirectParser binxml_parser(
+        nullptr, [&](const std::vector<XmlaColumn> &cols) { schema = cols; },
+        nullptr, nullptr, true);
+
+    auto is_likely_plain_xml = [](const uint8_t *b, idx_t len) -> bool {
+      idx_t pos = 0;
+      if (len >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) {
+        pos = 3;
+      }
+      while (pos < len && (b[pos] == ' ' || b[pos] == '\t' || b[pos] == '\r' ||
+                           b[pos] == '\n')) {
+        pos++;
+      }
+      if (pos + 1 >= len || b[pos] != '<') {
+        return false;
+      }
+      unsigned char next = b[pos + 1];
+      return next == '?' || next == '!' || next == '/' || next == '_' ||
+             next == ':' || (next >= 'A' && next <= 'Z') ||
+             (next >= 'a' && next <= 'z');
+    };
+    auto is_binxml_header = [](const uint8_t *b, idx_t len) -> bool {
+      return len >= 3 && b[0] == 0xDF && b[1] == 0xFF &&
+             (b[2] == 0x01 || b[2] == 0x02);
+    };
+
+    auto feed_inner = [&](const_data_ptr_t d, idx_t n) -> bool {
+      if (n == 0) {
+        return true;
+      }
+      if (inner_kind == InnerKind::UNKNOWN) {
+        inner_prefix.append(reinterpret_cast<const char *>(d), n);
+        if (inner_prefix.size() < 2) {
           return true;
         }
-        return parser.Feed(data, data_length);
-      },
-      false);
-  bool decoded_response = false;
-  if (buffer_response) {
-    decoded_response = DecodeBufferedXmlaResponse(response, buffered_response,
-                                                  parser, "schema");
+        auto *bytes = reinterpret_cast<const uint8_t *>(inner_prefix.data());
+        if (bytes[0] == 0xDF && bytes[1] == 0xFF) {
+          inner_kind = InnerKind::BINXML;
+          auto ok = binxml_parser.Feed(const_data_ptr_cast(inner_prefix.data()),
+                                       inner_prefix.size());
+          inner_prefix.clear();
+          return ok;
+        }
+        inner_kind = InnerKind::TEXT_XML;
+        auto ok = xml_parser.Feed(const_data_ptr_cast(inner_prefix.data()),
+                                  inner_prefix.size());
+        inner_prefix.clear();
+        return ok;
+      }
+      if (inner_kind == InnerKind::BINXML) {
+        return binxml_parser.Feed(d, n);
+      }
+      return xml_parser.Feed(d, n);
+    };
+
+    auto response = http->PostStream(
+        request.url,
+        XmlaHeaders(request, schema_transport_mode, &session_state), envelope,
+        "text/xml",
+        [&](const_data_ptr_t data, idx_t data_length) {
+          if (raw_excerpt.size() < 16384) {
+            auto take =
+                MinValue<idx_t>(16384 - raw_excerpt.size(), data_length);
+            raw_excerpt.append(reinterpret_cast<const char *>(data), take);
+          }
+          if (!stream_error.empty()) {
+            return false;
+          }
+          try {
+            if (wire_kind == WireKind::UNKNOWN) {
+              probe_prefix.append(reinterpret_cast<const char *>(data),
+                                  data_length);
+              if (probe_prefix.size() < 5) {
+                return true;
+              }
+              auto *b = reinterpret_cast<const uint8_t *>(probe_prefix.data());
+              if (is_likely_plain_xml(b, probe_prefix.size())) {
+                wire_kind = WireKind::PLAIN_XML;
+                auto ok =
+                    xml_parser.Feed(const_data_ptr_cast(probe_prefix.data()),
+                                    probe_prefix.size());
+                probe_prefix.clear();
+                return ok;
+              }
+              if (is_binxml_header(b, probe_prefix.size())) {
+                wire_kind = WireKind::RAW_BINXML;
+                decoded_response = true;
+                auto ok =
+                    binxml_parser.Feed(const_data_ptr_cast(probe_prefix.data()),
+                                       probe_prefix.size());
+                probe_prefix.clear();
+                return ok;
+              }
+              if (schema_transport_mode == XmlaTransportMode::XPRESS ||
+                  schema_transport_mode == XmlaTransportMode::SX_XPRESS) {
+                wire_kind = WireKind::XPRESS_WRAP;
+                decoded_response = true;
+                auto ok =
+                    xpress_stream.Feed(const_data_ptr_cast(probe_prefix.data()),
+                                       probe_prefix.size(), feed_inner);
+                probe_prefix.clear();
+                return ok;
+              }
+              wire_kind = WireKind::PLAIN_XML;
+              auto ok =
+                  xml_parser.Feed(const_data_ptr_cast(probe_prefix.data()),
+                                  probe_prefix.size());
+              probe_prefix.clear();
+              return ok;
+            }
+            if (wire_kind == WireKind::XPRESS_WRAP) {
+              return xpress_stream.Feed(data, data_length, feed_inner);
+            }
+            if (wire_kind == WireKind::RAW_BINXML) {
+              return binxml_parser.Feed(data, data_length);
+            }
+            return xml_parser.Feed(data, data_length);
+          } catch (const Exception &ex) {
+            stream_error = ex.what();
+            return false;
+          } catch (const std::exception &ex) {
+            stream_error = ex.what();
+            return false;
+          }
+        },
+        false);
+
+    if (stream_error.empty() && !probe_prefix.empty()) {
+      try {
+        xml_parser.Feed(const_data_ptr_cast(probe_prefix.data()),
+                        probe_prefix.size());
+      } catch (const std::exception &ex) {
+        stream_error = ex.what();
+      }
+      probe_prefix.clear();
+    }
+    if (stream_error.empty() && !inner_prefix.empty()) {
+      try {
+        inner_kind = InnerKind::TEXT_XML;
+        xml_parser.Feed(const_data_ptr_cast(inner_prefix.data()),
+                        inner_prefix.size());
+      } catch (const std::exception &ex) {
+        stream_error = ex.what();
+      }
+      inner_prefix.clear();
+    }
+
+    if (stream_error.empty() && response.status >= 200 &&
+        response.status < 300) {
+      bool parser_stopped_early =
+          binxml_parser.StoppedEarly() || xml_parser.StoppedEarly();
+      try {
+        if (wire_kind == WireKind::XPRESS_WRAP && !parser_stopped_early &&
+            !response.HasRequestError()) {
+          xpress_stream.Finish();
+        }
+        if (wire_kind == WireKind::RAW_BINXML ||
+            inner_kind == InnerKind::BINXML) {
+          binxml_parser.Finish();
+        } else {
+          xml_parser.Finish();
+        }
+      } catch (const Exception &ex) {
+        if (!parser_stopped_early || schema.empty()) {
+          stream_error = ex.what();
+        }
+      } catch (const std::exception &ex) {
+        if (!parser_stopped_early || schema.empty()) {
+          stream_error = ex.what();
+        }
+      }
+    }
+
+    if (wire_kind == WireKind::RAW_BINXML || inner_kind == InnerKind::BINXML) {
+      discovered_session_id = binxml_parser.SessionId();
+      if (binxml_parser.HasFault()) {
+        fault_message = binxml_parser.GetFaultMessage();
+      }
+      stopped_early = binxml_parser.StoppedEarly();
+      if (schema.empty() && binxml_parser.HasSchema()) {
+        schema = binxml_parser.Columns();
+      }
+    } else {
+      discovered_session_id = xml_parser.SessionId();
+      if (xml_parser.HasFault()) {
+        fault_message = xml_parser.GetFaultMessage();
+      }
+      stopped_early = xml_parser.StoppedEarly();
+      if (schema.empty() && xml_parser.HasSchema()) {
+        schema = xml_parser.Columns();
+      }
+    }
+
+    if (!fault_message.empty() && !begin_session &&
+        !session_state.session_id.empty() && attempt == 0 &&
+        IsSessionInvalidFault(fault_message)) {
+      ReleaseXmlaSession(request, std::move(session_state), false);
+      continue;
+    }
+    UpdateSessionFromResponse(response, discovered_session_id, session_state);
+    bool session_ok = fault_message.empty() && stream_error.empty() &&
+                      response.status >= 200 && response.status < 300 &&
+                      (!response.HasRequestError() || stopped_early);
+    ReleaseXmlaSession(request, std::move(session_state), session_ok);
+
+    if (!fault_message.empty()) {
+      throw IOException("XMLA schema probe failed: %s", fault_message.c_str());
+    }
+    if (response.status >= 400) {
+      auto detail =
+          !raw_excerpt.empty()
+              ? raw_excerpt
+              : (!response.body.empty() ? response.body : response.reason);
+      if (response.status == 500 && LooksLikePausedCapacityError(detail)) {
+        throw IOException(
+            "XMLA schema probe http %d: Power BI/Fabric capacity appears to be "
+            "paused or unavailable. Resume the capacity that hosts this "
+            "semantic model, then retry the query. Original service message: "
+            "%s",
+            response.status, detail.c_str());
+      }
+      throw IOException("XMLA schema probe http %d: %s", response.status,
+                        detail.c_str());
+    }
+    if (!stopped_early) {
+      if (!stream_error.empty()) {
+        throw IOException("%s", stream_error.c_str());
+      }
+      ValidateXmlaContentType(response, "XMLA schema probe", decoded_response);
+      if (response.HasRequestError()) {
+        throw IOException("XMLA schema probe request failed: %s",
+                          response.request_error.c_str());
+      }
+    }
+    if (schema.empty()) {
+      throw IOException("XMLA schema probe did not discover any columns");
+    }
+    return schema;
   }
-  parser.Finish();
-  ValidateHttpResponse(response, parser, "XMLA schema probe", true,
-                       decoded_response);
-  if (schema.empty()) {
-    throw IOException("XMLA schema probe did not discover any columns");
+  throw IOException("XMLA schema probe did not discover any columns");
+}
+
+void XmlaExecutor::ExecuteStreamingDirect(
+    const XmlaRequest &request, const std::vector<XmlaColumn> *known_columns,
+    bool include_schema,
+    const std::function<void(const std::vector<XmlaColumn> &columns)>
+        &on_schema,
+    const std::function<bool(unique_ptr<DataChunk> chunk)> &on_chunk,
+    const std::function<bool()> &should_stop) {
+  auto transport_mode = ResolveXmlaTransportMode();
+  auto use_sessions =
+      !XmlaSessionPoolingDisabled() && !request.xmla_server.empty();
+
+  // If streaming SX parser was explicitly disabled via env var and we have
+  // known columns, delegate to legacy ExecuteStreaming -> DataChunk adapter.
+  if (!EnableStreamingSxParser() && known_columns && !include_schema) {
+    vector<LogicalType> types;
+    types.reserve(known_columns->size());
+    for (const auto &c : *known_columns) {
+      types.push_back(c.duckdb_type);
+    }
+    auto make_chunk = [&]() {
+      auto c = make_uniq<DataChunk>();
+      c->Initialize(Allocator::DefaultAllocator(), types, STANDARD_VECTOR_SIZE);
+      return c;
+    };
+    auto cur = make_chunk();
+    idx_t cur_rows = 0;
+    ExecuteStreaming(
+        request, known_columns, on_schema,
+        [&](const std::vector<Value> &row) {
+          if (cur_rows >= STANDARD_VECTOR_SIZE) {
+            cur->SetChildCardinality(cur_rows);
+            cur_rows = 0;
+            if (!on_chunk(std::move(cur))) {
+              return false;
+            }
+            cur = make_chunk();
+          }
+          for (idx_t i = 0; i < row.size(); i++) {
+            auto &vec = cur->data[i];
+            if (!TrySetFlatVectorValue(vec, cur_rows, row[i], types[i])) {
+              vec.SetValue(cur_rows, row[i]);
+            }
+          }
+          cur_rows++;
+          return true;
+        },
+        should_stop);
+    if (cur_rows > 0) {
+      cur->SetChildCardinality(cur_rows);
+      on_chunk(std::move(cur));
+    }
+    return;
   }
-  return schema;
+
+  for (int attempt = 0; attempt < 2; attempt++) {
+    auto session_state = AcquireXmlaSession(request);
+    bool begin_session = use_sessions && session_state.session_id.empty();
+    auto envelope = BuildXmlaExecuteEnvelopeForTransport(
+        request.catalog, request.statement, request.effective_user_name,
+        transport_mode, include_schema, begin_session,
+        session_state.session_id);
+
+    auto start_time = std::chrono::steady_clock::now();
+    std::string raw_excerpt;
+    std::string stream_error;
+    bool emitted_any_chunk = false;
+    bool decoded_response = false;
+    idx_t total_decompressed_bytes = 0;
+
+    auto tracked_on_chunk = [&](unique_ptr<DataChunk> chunk) -> bool {
+      emitted_any_chunk = true;
+      return on_chunk ? on_chunk(std::move(chunk)) : true;
+    };
+
+    // Fallback XML -> DataChunk adapter (used for plain, xpress, or plain SOAP
+    // faults returned on sx_xpress).
+    vector<LogicalType> xml_col_types;
+    unique_ptr<DataChunk> xml_cur_chunk;
+    idx_t xml_cur_rows = 0;
+    auto init_xml_types = [&](const std::vector<XmlaColumn> &cols) {
+      xml_col_types.clear();
+      xml_col_types.reserve(cols.size());
+      for (const auto &c : cols) {
+        xml_col_types.push_back(c.duckdb_type);
+      }
+    };
+    if (known_columns) {
+      init_xml_types(*known_columns);
+    }
+    auto flush_xml_chunk = [&]() -> bool {
+      if (!xml_cur_chunk || xml_cur_rows == 0) {
+        return true;
+      }
+      xml_cur_chunk->SetChildCardinality(xml_cur_rows);
+      auto to_send = std::move(xml_cur_chunk);
+      xml_cur_rows = 0;
+      return tracked_on_chunk(std::move(to_send));
+    };
+
+    XmlaStreamParser xml_parser(
+        false,
+        [&](const std::vector<XmlaColumn> &cols) {
+          init_xml_types(cols);
+          if (on_schema) {
+            on_schema(cols);
+          }
+        },
+        [&](const std::vector<Value> &row) -> bool {
+          if (should_stop && should_stop()) {
+            return false;
+          }
+          if (!xml_cur_chunk) {
+            xml_cur_chunk = make_uniq<DataChunk>();
+            xml_cur_chunk->Initialize(Allocator::DefaultAllocator(),
+                                      xml_col_types, STANDARD_VECTOR_SIZE);
+            xml_cur_rows = 0;
+          }
+          if (row.size() != xml_col_types.size()) {
+            throw IOException(
+                "XMLA row column count (%llu) does not match "
+                "bound schema (%llu)",
+                static_cast<unsigned long long>(row.size()),
+                static_cast<unsigned long long>(xml_col_types.size()));
+          }
+          for (idx_t i = 0; i < row.size(); i++) {
+            auto &vec = xml_cur_chunk->data[i];
+            if (!TrySetFlatVectorValue(vec, xml_cur_rows, row[i],
+                                       xml_col_types[i])) {
+              vec.SetValue(xml_cur_rows, row[i]);
+            }
+          }
+          xml_cur_rows++;
+          if (xml_cur_rows >= STANDARD_VECTOR_SIZE) {
+            return flush_xml_chunk();
+          }
+          return true;
+        },
+        known_columns);
+
+    MsBinXmlDirectParser binxml_parser(known_columns, on_schema,
+                                       tracked_on_chunk, should_stop, false);
+
+    enum class WireKind : uint8_t {
+      UNKNOWN,
+      PLAIN_XML,
+      RAW_BINXML,
+      XPRESS_WRAP
+    };
+    enum class InnerKind : uint8_t { UNKNOWN, TEXT_XML, BINXML };
+    WireKind wire_kind = WireKind::UNKNOWN;
+    InnerKind inner_kind = InnerKind::UNKNOWN;
+    std::string prefix_buf;
+    std::string inner_prefix;
+    XpressLz77FrameStream xpress_stream;
+
+    auto is_likely_plain_xml = [](const uint8_t *b, idx_t len) -> bool {
+      idx_t pos = 0;
+      if (len >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) {
+        pos = 3;
+      }
+      while (pos < len && (b[pos] == ' ' || b[pos] == '\t' || b[pos] == '\r' ||
+                           b[pos] == '\n')) {
+        pos++;
+      }
+      if (pos + 1 >= len || b[pos] != '<') {
+        return false;
+      }
+      unsigned char next = b[pos + 1];
+      return next == '?' || next == '!' || next == '/' || next == '_' ||
+             next == ':' || (next >= 'A' && next <= 'Z') ||
+             (next >= 'a' && next <= 'z');
+    };
+    auto is_binxml_header = [](const uint8_t *b, idx_t len) -> bool {
+      return len >= 3 && b[0] == 0xDF && b[1] == 0xFF &&
+             (b[2] == 0x01 || b[2] == 0x02);
+    };
+
+    auto feed_inner = [&](const_data_ptr_t d, idx_t n) -> bool {
+      if (n == 0) {
+        return true;
+      }
+      total_decompressed_bytes += n;
+      if (inner_kind == InnerKind::UNKNOWN) {
+        inner_prefix.append(reinterpret_cast<const char *>(d), n);
+        if (inner_prefix.size() < 2) {
+          return true;
+        }
+        auto *bytes = reinterpret_cast<const uint8_t *>(inner_prefix.data());
+        if (bytes[0] == 0xDF && bytes[1] == 0xFF) {
+          inner_kind = InnerKind::BINXML;
+          auto ok = binxml_parser.Feed(const_data_ptr_cast(inner_prefix.data()),
+                                       inner_prefix.size());
+          inner_prefix.clear();
+          return ok;
+        }
+        inner_kind = InnerKind::TEXT_XML;
+        auto ok = xml_parser.Feed(const_data_ptr_cast(inner_prefix.data()),
+                                  inner_prefix.size());
+        inner_prefix.clear();
+        return ok;
+      }
+      if (inner_kind == InnerKind::BINXML) {
+        return binxml_parser.Feed(d, n);
+      }
+      return xml_parser.Feed(d, n);
+    };
+
+    auto response = http->PostStream(
+        request.url, XmlaHeaders(request, transport_mode, &session_state),
+        envelope, "text/xml",
+        [&](const_data_ptr_t data, idx_t data_length) -> bool {
+          if (should_stop && should_stop()) {
+            return false;
+          }
+          if (raw_excerpt.size() < 16384) {
+            auto take =
+                MinValue<idx_t>(16384 - raw_excerpt.size(), data_length);
+            raw_excerpt.append(reinterpret_cast<const char *>(data), take);
+          }
+          if (!stream_error.empty()) {
+            return false;
+          }
+          try {
+            if (wire_kind == WireKind::UNKNOWN) {
+              prefix_buf.append(reinterpret_cast<const char *>(data),
+                                data_length);
+              if (prefix_buf.size() < 5) {
+                return true;
+              }
+              auto *b = reinterpret_cast<const uint8_t *>(prefix_buf.data());
+              if (is_likely_plain_xml(b, prefix_buf.size())) {
+                wire_kind = WireKind::PLAIN_XML;
+                auto ok = xml_parser.Feed(
+                    const_data_ptr_cast(prefix_buf.data()), prefix_buf.size());
+                prefix_buf.clear();
+                return ok;
+              }
+              if (is_binxml_header(b, prefix_buf.size())) {
+                wire_kind = WireKind::RAW_BINXML;
+                decoded_response = true;
+                auto ok = binxml_parser.Feed(
+                    const_data_ptr_cast(prefix_buf.data()), prefix_buf.size());
+                prefix_buf.clear();
+                return ok;
+              }
+              if (transport_mode == XmlaTransportMode::XPRESS ||
+                  transport_mode == XmlaTransportMode::SX_XPRESS) {
+                wire_kind = WireKind::XPRESS_WRAP;
+                decoded_response = true;
+                auto ok =
+                    xpress_stream.Feed(const_data_ptr_cast(prefix_buf.data()),
+                                       prefix_buf.size(), feed_inner);
+                prefix_buf.clear();
+                return ok;
+              }
+              wire_kind = WireKind::PLAIN_XML;
+              auto ok = xml_parser.Feed(const_data_ptr_cast(prefix_buf.data()),
+                                        prefix_buf.size());
+              prefix_buf.clear();
+              return ok;
+            }
+            if (wire_kind == WireKind::XPRESS_WRAP) {
+              return xpress_stream.Feed(data, data_length, feed_inner);
+            }
+            if (wire_kind == WireKind::RAW_BINXML) {
+              return binxml_parser.Feed(data, data_length);
+            }
+            return xml_parser.Feed(data, data_length);
+          } catch (const Exception &ex) {
+            stream_error = ex.what();
+            return false;
+          } catch (const std::exception &ex) {
+            stream_error = ex.what();
+            return false;
+          }
+        },
+        false);
+
+    if (should_stop && should_stop()) {
+      ReleaseXmlaSession(request, std::move(session_state), false);
+      return;
+    }
+
+    if (stream_error.empty() && !prefix_buf.empty()) {
+      try {
+        xml_parser.Feed(const_data_ptr_cast(prefix_buf.data()),
+                        prefix_buf.size());
+      } catch (const std::exception &ex) {
+        stream_error = ex.what();
+      }
+      prefix_buf.clear();
+    }
+    if (stream_error.empty() && !inner_prefix.empty()) {
+      try {
+        inner_kind = InnerKind::TEXT_XML;
+        xml_parser.Feed(const_data_ptr_cast(inner_prefix.data()),
+                        inner_prefix.size());
+      } catch (const std::exception &ex) {
+        stream_error = ex.what();
+      }
+      inner_prefix.clear();
+    }
+
+    bool used_binxml =
+        (wire_kind == WireKind::RAW_BINXML || inner_kind == InnerKind::BINXML);
+    if (stream_error.empty() && !response.HasRequestError() &&
+        response.status >= 200 && response.status < 300) {
+      try {
+        if (wire_kind == WireKind::XPRESS_WRAP) {
+          xpress_stream.Finish();
+        }
+        if (used_binxml) {
+          binxml_parser.Finish();
+        } else {
+          xml_parser.Finish();
+          flush_xml_chunk();
+        }
+      } catch (const Exception &ex) {
+        stream_error = ex.what();
+      } catch (const std::exception &ex) {
+        stream_error = ex.what();
+      }
+    }
+
+    std::string discovered_session_id =
+        used_binxml ? binxml_parser.SessionId() : xml_parser.SessionId();
+    std::string fault_message;
+    if (used_binxml && binxml_parser.HasFault()) {
+      fault_message = binxml_parser.GetFaultMessage();
+    } else if (!used_binxml && xml_parser.HasFault()) {
+      fault_message = xml_parser.GetFaultMessage();
+    }
+
+    if (!fault_message.empty() && !emitted_any_chunk && !begin_session &&
+        !session_state.session_id.empty() && attempt == 0 &&
+        IsSessionInvalidFault(fault_message)) {
+      ReleaseXmlaSession(request, std::move(session_state), false);
+      continue;
+    }
+
+    UpdateSessionFromResponse(response, discovered_session_id, session_state);
+    bool session_ok = fault_message.empty() && stream_error.empty() &&
+                      !response.HasRequestError() && response.status >= 200 &&
+                      response.status < 300;
+    ReleaseXmlaSession(request, std::move(session_state), session_ok);
+
+    if (!fault_message.empty()) {
+      throw IOException("XMLA execution failed: %s", fault_message.c_str());
+    }
+    if (response.status >= 400) {
+      auto detail =
+          !raw_excerpt.empty()
+              ? raw_excerpt
+              : (!response.body.empty() ? response.body : response.reason);
+      if (response.status == 500 && LooksLikePausedCapacityError(detail)) {
+        throw IOException(
+            "XMLA execution http %d: Power BI/Fabric capacity appears to be "
+            "paused or unavailable. Resume the capacity that hosts this "
+            "semantic model, then retry the query. Original service message: "
+            "%s",
+            response.status, detail.c_str());
+      }
+      throw IOException("XMLA execution http %d: %s", response.status,
+                        detail.c_str());
+    }
+    if (!stream_error.empty()) {
+      throw IOException("%s", stream_error.c_str());
+    }
+    ValidateXmlaContentType(response, "XMLA execution", decoded_response);
+    if (response.HasRequestError()) {
+      throw IOException("XMLA execution request failed: %s",
+                        response.request_error.c_str());
+    }
+    if (DebugTimingsEnabled() && used_binxml) {
+      DebugTiming("SX_XPRESS direct streaming total", start_time);
+      std::fprintf(
+          stderr,
+          "[pbi_scanner] SX direct streaming: %llu rows, %llu chunks "
+          "(decompressed %llu bytes)\n",
+          static_cast<unsigned long long>(binxml_parser.ProducedRows()),
+          static_cast<unsigned long long>(binxml_parser.PublishedChunks()),
+          static_cast<unsigned long long>(total_decompressed_bytes));
+    }
+    return;
+  }
 }
 
 void XmlaExecutor::ExecuteStreaming(
@@ -3578,172 +4439,295 @@ void XmlaExecutor::ExecuteStreaming(
         &on_schema,
     const std::function<bool(const std::vector<Value> &row)> &on_row,
     const std::function<bool()> &should_stop) {
-  auto envelope = BuildXmlaExecuteEnvelope(request.catalog, request.statement,
-                                           request.effective_user_name);
   auto transport_mode = ResolveXmlaTransportMode();
-  auto streaming_sx_response = PbiSupportsSxStreamingExecution() &&
-                               EnableStreamingSxParser() &&
-                               EnableSsasFastRowParser() && known_columns &&
-                               (transport_mode == XmlaTransportMode::SX ||
-                                transport_mode == XmlaTransportMode::SX_XPRESS);
-  auto buffer_response =
-      transport_mode != XmlaTransportMode::PLAIN && !streaming_sx_response;
-  std::string buffered_response;
-  XmlaStreamParser parser(false, on_schema, on_row, known_columns);
+  auto use_sessions =
+      !XmlaSessionPoolingDisabled() && !request.xmla_server.empty();
+
+  for (int attempt = 0; attempt < 2; attempt++) {
+    auto session_state = AcquireXmlaSession(request);
+    bool begin_session = use_sessions && session_state.session_id.empty();
+    auto envelope = BuildXmlaExecuteEnvelopeForTransport(
+        request.catalog, request.statement, request.effective_user_name,
+        transport_mode, false, begin_session, session_state.session_id);
+    auto streaming_sx_response =
+        PbiSupportsSxStreamingExecution() && EnableStreamingSxParser() &&
+        EnableSsasFastRowParser() && known_columns &&
+        (transport_mode == XmlaTransportMode::SX ||
+         transport_mode == XmlaTransportMode::SX_XPRESS);
+    auto buffer_response =
+        transport_mode != XmlaTransportMode::PLAIN && !streaming_sx_response;
+    std::string buffered_response;
+    bool emitted_any_row = false;
+    auto tracked_on_row = [&](const std::vector<Value> &row) {
+      emitted_any_row = true;
+      return on_row ? on_row(row) : true;
+    };
+    XmlaStreamParser parser(false, on_schema, tracked_on_row, known_columns);
 #if PBI_SUPPORTS_BACKGROUND_THREADS
-  unique_ptr<SsasFastRowParser> streaming_parser;
-  std::mutex stream_lock;
-  std::condition_variable stream_cv;
-  std::deque<std::string> stream_blocks;
-  std::thread stream_parser_thread;
-  std::string stream_error;
-  bool stream_done = false;
-  static constexpr idx_t MAX_STREAM_BLOCKS = 64;
-  if (streaming_sx_response) {
-    streaming_parser =
-        make_uniq<SsasFastRowParser>(*known_columns, on_row, should_stop);
-    stream_parser_thread = std::thread([&]() {
-      try {
-        while (true) {
-          std::string block;
-          {
-            std::unique_lock<std::mutex> guard(stream_lock);
-            stream_cv.wait(guard, [&]() {
-              return stream_done || !stream_blocks.empty() ||
-                     (should_stop && should_stop());
-            });
-            if ((should_stop && should_stop()) ||
-                (!stream_error.empty() && stream_blocks.empty())) {
+    unique_ptr<SsasFastRowParser> streaming_parser;
+    std::mutex stream_lock;
+    std::condition_variable stream_cv;
+    std::deque<std::string> stream_blocks;
+    std::thread stream_parser_thread;
+    std::string stream_error;
+    bool stream_done = false;
+    bool stream_plain_xml_fallback = false;
+    std::string stream_prefix;
+    static constexpr idx_t MAX_STREAM_BLOCKS = 64;
+    struct StreamThreadGuard {
+      std::mutex &lock;
+      std::condition_variable &cv;
+      bool &done;
+      std::thread &worker;
+      void Join() {
+        {
+          std::lock_guard<std::mutex> guard(lock);
+          done = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) {
+          worker.join();
+        }
+      }
+      ~StreamThreadGuard() { Join(); }
+    } stream_thread_guard{stream_lock, stream_cv, stream_done,
+                          stream_parser_thread};
+    if (streaming_sx_response) {
+      streaming_parser = make_uniq<SsasFastRowParser>(
+          *known_columns, tracked_on_row, should_stop);
+      stream_parser_thread = std::thread([&]() {
+        try {
+          while (true) {
+            std::string block;
+            {
+              std::unique_lock<std::mutex> guard(stream_lock);
+              stream_cv.wait(guard, [&]() {
+                return stream_done || !stream_blocks.empty() ||
+                       (should_stop && should_stop());
+              });
+              if ((should_stop && should_stop()) ||
+                  (!stream_error.empty() && stream_blocks.empty())) {
+                return;
+              }
+              if (stream_blocks.empty()) {
+                break;
+              }
+              block = std::move(stream_blocks.front());
+              stream_blocks.pop_front();
+            }
+            stream_cv.notify_all();
+            if (!streaming_parser->Feed(const_data_ptr_cast(block.data()),
+                                        block.size())) {
               return;
             }
-            if (stream_blocks.empty()) {
-              break;
-            }
-            block = std::move(stream_blocks.front());
-            stream_blocks.pop_front();
           }
-          stream_cv.notify_all();
-          if (!streaming_parser->Feed(const_data_ptr_cast(block.data()),
-                                      block.size())) {
-            return;
-          }
+          streaming_parser->Finish();
+        } catch (const Exception &ex) {
+          std::lock_guard<std::mutex> guard(stream_lock);
+          stream_error = ex.what();
+        } catch (const std::exception &ex) {
+          std::lock_guard<std::mutex> guard(stream_lock);
+          stream_error = ex.what();
         }
-        streaming_parser->Finish();
-      } catch (const Exception &ex) {
-        std::lock_guard<std::mutex> guard(stream_lock);
-        stream_error = ex.what();
-      } catch (const std::exception &ex) {
-        std::lock_guard<std::mutex> guard(stream_lock);
-        stream_error = ex.what();
+        stream_cv.notify_all();
+      });
+    }
+    XpressLz77FrameStream xpress_stream;
+    auto push_stream_block = [&](const_data_ptr_t data, idx_t data_length) {
+      if (data_length == 0) {
+        return true;
       }
+      std::string block(reinterpret_cast<const char *>(data), data_length);
+      std::unique_lock<std::mutex> guard(stream_lock);
+      stream_cv.wait(guard, [&]() {
+        return stream_blocks.size() < MAX_STREAM_BLOCKS ||
+               !stream_error.empty() || (should_stop && should_stop());
+      });
+      if (!stream_error.empty() || (should_stop && should_stop())) {
+        return false;
+      }
+      stream_blocks.push_back(std::move(block));
+      guard.unlock();
       stream_cv.notify_all();
-    });
-  }
-  XpressLz77FrameStream xpress_stream;
-  auto push_stream_block = [&](const_data_ptr_t data, idx_t data_length) {
-    if (data_length == 0) {
       return true;
-    }
-    std::string block(reinterpret_cast<const char *>(data), data_length);
-    std::unique_lock<std::mutex> guard(stream_lock);
-    stream_cv.wait(guard, [&]() {
-      return stream_blocks.size() < MAX_STREAM_BLOCKS ||
-             !stream_error.empty() || (should_stop && should_stop());
-    });
-    if (!stream_error.empty() || (should_stop && should_stop())) {
-      return false;
-    }
-    stream_blocks.push_back(std::move(block));
-    guard.unlock();
-    stream_cv.notify_all();
-    return true;
-  };
+    };
 #endif
-  auto response = http->PostStream(
-      request.url, XmlaHeaders(request, transport_mode), envelope, "text/xml",
-      [&](const_data_ptr_t data, idx_t data_length) {
-        if (should_stop && should_stop()) {
-          return false;
-        }
-#if PBI_SUPPORTS_BACKGROUND_THREADS
-        if (streaming_sx_response) {
-          if (transport_mode == XmlaTransportMode::SX_XPRESS) {
-            return xpress_stream.Feed(data, data_length,
-                                      [&](const_data_ptr_t decompressed_data,
-                                          idx_t decompressed_length) {
-                                        return push_stream_block(
-                                            decompressed_data,
-                                            decompressed_length);
-                                      });
+    auto response = http->PostStream(
+        request.url, XmlaHeaders(request, transport_mode, &session_state),
+        envelope, "text/xml",
+        [&](const_data_ptr_t data, idx_t data_length) -> bool {
+          if (should_stop && should_stop()) {
+            return false;
           }
-          return push_stream_block(data, data_length);
-        }
-#endif
-        if (buffer_response) {
-          buffered_response.append(reinterpret_cast<const char *>(data),
-                                   data_length);
-          return true;
-        }
-        return parser.Feed(data, data_length);
-      },
-      true);
-  bool decoded_response = streaming_sx_response;
 #if PBI_SUPPORTS_BACKGROUND_THREADS
-  if (streaming_sx_response) {
-    if (!(should_stop && should_stop()) && !response.HasRequestError() &&
-        transport_mode == XmlaTransportMode::SX_XPRESS) {
-      try {
-        xpress_stream.Finish();
-      } catch (const Exception &ex) {
-        std::lock_guard<std::mutex> guard(stream_lock);
-        stream_error = ex.what();
-      }
-    }
-    {
-      std::lock_guard<std::mutex> guard(stream_lock);
-      stream_done = true;
-    }
-    stream_cv.notify_all();
-    if (stream_parser_thread.joinable()) {
-      stream_parser_thread.join();
-    }
-    if (!stream_error.empty()) {
-      throw IOException("%s", stream_error.c_str());
-    }
-    if (DebugTimingsEnabled()) {
-      std::fprintf(
-          stderr,
-          "[pbi_scanner] SX streaming execution rows: %llu "
-          "(decompressed %llu bytes, pending compressed %llu bytes)\n",
-          static_cast<unsigned long long>(streaming_parser->ProducedRows()),
-          static_cast<unsigned long long>(xpress_stream.DecompressedBytes()),
-          static_cast<unsigned long long>(xpress_stream.BufferedBytes()));
-    }
-  }
+          if (streaming_sx_response) {
+            try {
+              if (stream_plain_xml_fallback) {
+                return parser.Feed(data, data_length);
+              }
+              if (stream_prefix.size() < 5 &&
+                  xpress_stream.DecompressedBytes() == 0 &&
+                  xpress_stream.BufferedBytes() == 0) {
+                stream_prefix.append(reinterpret_cast<const char *>(data),
+                                     data_length);
+                if (stream_prefix.size() < 5) {
+                  return true;
+                }
+                auto *b =
+                    reinterpret_cast<const uint8_t *>(stream_prefix.data());
+                idx_t p = 0;
+                if (stream_prefix.size() >= 3 && b[0] == 0xEF && b[1] == 0xBB &&
+                    b[2] == 0xBF) {
+                  p = 3;
+                }
+                while (p < stream_prefix.size() &&
+                       (b[p] == ' ' || b[p] == '\t' || b[p] == '\r' ||
+                        b[p] == '\n')) {
+                  p++;
+                }
+                if (p + 1 < stream_prefix.size() && b[p] == '<' &&
+                    (b[p + 1] == '?' || b[p + 1] == '!' || b[p + 1] == '/' ||
+                     b[p + 1] == '_' || b[p + 1] == ':' ||
+                     (b[p + 1] >= 'A' && b[p + 1] <= 'Z') ||
+                     (b[p + 1] >= 'a' && b[p + 1] <= 'z'))) {
+                  stream_plain_xml_fallback = true;
+                  auto ok =
+                      parser.Feed(const_data_ptr_cast(stream_prefix.data()),
+                                  stream_prefix.size());
+                  stream_prefix.clear();
+                  return ok;
+                }
+                auto init_data = const_data_ptr_cast(stream_prefix.data());
+                auto init_len = stream_prefix.size();
+                bool ok = true;
+                if (transport_mode == XmlaTransportMode::SX_XPRESS) {
+                  ok = xpress_stream.Feed(
+                      init_data, init_len,
+                      [&](const_data_ptr_t decompressed_data,
+                          idx_t decompressed_length) {
+                        return push_stream_block(decompressed_data,
+                                                 decompressed_length);
+                      });
+                } else {
+                  ok = push_stream_block(init_data, init_len);
+                }
+                stream_prefix.clear();
+                return ok;
+              }
+              if (transport_mode == XmlaTransportMode::SX_XPRESS) {
+                return xpress_stream.Feed(
+                    data, data_length,
+                    [&](const_data_ptr_t decompressed_data,
+                        idx_t decompressed_length) {
+                      return push_stream_block(decompressed_data,
+                                               decompressed_length);
+                    });
+              }
+              return push_stream_block(data, data_length);
+            } catch (const Exception &ex) {
+              std::lock_guard<std::mutex> guard(stream_lock);
+              if (stream_error.empty()) {
+                stream_error = ex.what();
+              }
+              stream_cv.notify_all();
+              return false;
+            } catch (const std::exception &ex) {
+              std::lock_guard<std::mutex> guard(stream_lock);
+              if (stream_error.empty()) {
+                stream_error = ex.what();
+              }
+              stream_cv.notify_all();
+              return false;
+            }
+          }
 #endif
-  if (buffer_response && !(should_stop && should_stop())) {
-    try {
-      decoded_response = DecodeBufferedXmlaResponse(
-          response, buffered_response, parser, "execution", known_columns,
-          &on_row, &should_stop);
-    } catch (const Exception &ex) {
-      if ((transport_mode == XmlaTransportMode::SX ||
-           transport_mode == XmlaTransportMode::SX_XPRESS) &&
-          IsUnsupportedSsasTokenError(ex)) {
-        throw IOException(
-            "%s. Retry with PBI_SCANNER_XMLA_TRANSPORT=xpress for this query "
-            "shape while sx_xpress Date token coverage is expanded.",
-            ex.what());
+          if (buffer_response) {
+            buffered_response.append(reinterpret_cast<const char *>(data),
+                                     data_length);
+            return true;
+          }
+          return parser.Feed(data, data_length);
+        },
+        false);
+    bool decoded_response = streaming_sx_response;
+#if PBI_SUPPORTS_BACKGROUND_THREADS
+    if (streaming_sx_response) {
+      if (!stream_prefix.empty()) {
+        stream_plain_xml_fallback = true;
+        parser.Feed(const_data_ptr_cast(stream_prefix.data()),
+                    stream_prefix.size());
+        stream_prefix.clear();
       }
-      throw;
+      if (stream_plain_xml_fallback) {
+        decoded_response = false;
+      } else if (!(should_stop && should_stop()) &&
+                 !response.HasRequestError() &&
+                 transport_mode == XmlaTransportMode::SX_XPRESS) {
+        try {
+          xpress_stream.Finish();
+        } catch (const Exception &ex) {
+          std::lock_guard<std::mutex> guard(stream_lock);
+          if (stream_error.empty()) {
+            stream_error = ex.what();
+          }
+        }
+      }
+      stream_thread_guard.Join();
+      if (!stream_error.empty()) {
+        ReleaseXmlaSession(request, std::move(session_state), false);
+        throw IOException("%s", stream_error.c_str());
+      }
+      if (!stream_plain_xml_fallback && DebugTimingsEnabled()) {
+        std::fprintf(
+            stderr,
+            "[pbi_scanner] SX streaming execution rows: %llu "
+            "(decompressed %llu bytes, pending compressed %llu bytes)\n",
+            static_cast<unsigned long long>(streaming_parser->ProducedRows()),
+            static_cast<unsigned long long>(xpress_stream.DecompressedBytes()),
+            static_cast<unsigned long long>(xpress_stream.BufferedBytes()));
+      }
     }
-  }
-  parser.Finish();
-  if (should_stop && should_stop() && response.HasRequestError()) {
+#endif
+    if (buffer_response && !(should_stop && should_stop())) {
+      try {
+        std::function<bool(const std::vector<Value> &row)> row_cb =
+            tracked_on_row;
+        decoded_response = DecodeBufferedXmlaResponse(
+            response, buffered_response, parser, "execution", known_columns,
+            &row_cb, &should_stop);
+      } catch (const Exception &ex) {
+        ReleaseXmlaSession(request, std::move(session_state), false);
+        if ((transport_mode == XmlaTransportMode::SX ||
+             transport_mode == XmlaTransportMode::SX_XPRESS) &&
+            IsUnsupportedSsasTokenError(ex)) {
+          throw IOException(
+              "%s. Retry with PBI_SCANNER_XMLA_TRANSPORT=xpress for this query "
+              "shape while sx_xpress Date token coverage is expanded.",
+              ex.what());
+        }
+        throw;
+      }
+    }
+    parser.Finish();
+    if (should_stop && should_stop() && response.HasRequestError()) {
+      ReleaseXmlaSession(request, std::move(session_state), false);
+      return;
+    }
+    if (parser.HasFault() && !emitted_any_row && !begin_session &&
+        !session_state.session_id.empty() && attempt == 0 &&
+        IsSessionInvalidFault(parser.GetFaultMessage())) {
+      ReleaseXmlaSession(request, std::move(session_state), false);
+      continue;
+    }
+    UpdateSessionFromResponse(response, parser.SessionId(), session_state);
+    bool session_ok = !(should_stop && should_stop()) && !parser.HasFault() &&
+                      !response.HasRequestError() && response.status >= 200 &&
+                      response.status < 300;
+    ReleaseXmlaSession(request, std::move(session_state), session_ok);
+    ValidateHttpResponse(response, parser, "XMLA execution", false,
+                         decoded_response);
     return;
   }
-  ValidateHttpResponse(response, parser, "XMLA execution", false,
-                       decoded_response);
 }
 
 void XmlaExecutor::Stop() { http->Stop(); }

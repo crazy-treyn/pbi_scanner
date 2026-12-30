@@ -285,3 +285,152 @@ FROM dax_query(
 );
 ----
 service_principal auth is not supported in browser DuckDB-Wasm
+
+statement error
+SELECT *
+FROM dax_query(
+    'Data Source=powerbi://api.powerbi.com/v1.0/myorg/Example%20Workspace;',
+    'EVALUATE ROW("x", 1)'
+);
+----
+Initial Catalog is required
+
+statement error
+SELECT *
+FROM dax_query(
+    'Data Source=https://example.com/xmla?vs=sobe_wowvirtualserver&db=example_db;Initial Catalog=sobe_wowvirtualserver-example_db;',
+    'EVALUATE ROW("x", 1)',
+    secret_name := ''
+);
+----
+secret_name must not be empty
+
+statement error
+SELECT *
+FROM dax_query(
+    'Data Source=https://example.com/xmla?vs=sobe_wowvirtualserver&db=example_db;Initial Catalog=sobe_wowvirtualserver-example_db;Secret=one;',
+    'EVALUATE ROW("x", 1)',
+    secret_name := 'two'
+);
+----
+secret_name named parameter conflicts with Secret in the connection string
+
+statement error
+SELECT *
+FROM dax_query(
+    'Data Source=powerbi://attacker.example?.powerbi.com/v1.0/myorg/WS;Initial Catalog=example_semantic_model;',
+    'EVALUATE ROW("x", 1)'
+);
+----
+Data Source host contains invalid characters
+
+statement error
+SELECT *
+FROM dax_query(
+    'Data Source=powerbi://api.powerbi.com/v1.0/myorg/Example%20Workspace?readonly;Initial Catalog=example_semantic_model;',
+    'EVALUATE ROW("x", 1)'
+);
+----
+powerbi:// locators are not supported directly in DuckDB-Wasm
+
+query I
+SELECT count(*)
+FROM duckdb_settings()
+WHERE name IN (
+    'pbi_scanner_transport',
+    'pbi_scanner_dax_pushdown',
+    'pbi_scanner_parallel_partitions',
+    'pbi_scanner_partition_column'
+);
+----
+4
+
+statement ok
+SET pbi_scanner_transport='arrow';
+
+query T
+SELECT current_setting('pbi_scanner_transport');
+----
+arrow
+
+statement ok
+SET pbi_scanner_transport='xmla';
+
+query T
+SELECT current_setting('pbi_scanner_transport');
+----
+xmla
+
+statement ok
+SET pbi_scanner_transport='';
+
+query T
+SELECT current_setting('pbi_scanner_transport');
+----
+xmla
+
+statement error
+SET pbi_scanner_transport='sx_xpress';
+----
+unsupported pbi_scanner_transport "sx_xpress" (expected xmla or arrow)
+
+statement error
+SET pbi_scanner_transport='xpress';
+----
+unsupported pbi_scanner_transport "xpress" (expected xmla or arrow)
+
+statement error
+SET pbi_scanner_transport='sx';
+----
+unsupported pbi_scanner_transport "sx" (expected xmla or arrow)
+
+statement error
+SET pbi_scanner_transport='plain';
+----
+unsupported pbi_scanner_transport "plain" (expected xmla or arrow)
+
+statement error
+SET pbi_scanner_transport='auto';
+----
+unsupported pbi_scanner_transport "auto" (expected xmla or arrow)
+
+statement error
+SET pbi_scanner_transport='invalid_mode';
+----
+unsupported pbi_scanner_transport "invalid_mode" (expected xmla or arrow)
+
+statement ok
+SET pbi_scanner_dax_pushdown=false;
+
+statement ok
+SET pbi_scanner_dax_pushdown=true;
+
+statement ok
+SET pbi_scanner_parallel_partitions=1;
+
+statement ok
+SET pbi_scanner_parallel_partitions=32;
+
+statement error
+SET pbi_scanner_parallel_partitions=0;
+----
+pbi_scanner_parallel_partitions must be between 1 and 32
+
+statement error
+SET pbi_scanner_parallel_partitions=33;
+----
+pbi_scanner_parallel_partitions must be between 1 and 32
+
+statement error
+SET pbi_scanner_parallel_partitions=-1;
+----
+pbi_scanner_parallel_partitions must be between 1 and 32
+
+statement ok
+SET pbi_scanner_parallel_partitions=1;
+
+statement ok
+SET pbi_scanner_partition_column='Region';
+
+statement ok
+SET pbi_scanner_partition_column='';

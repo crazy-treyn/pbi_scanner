@@ -79,9 +79,6 @@ const char *XmlaTransportFlags(XmlaTransportMode mode) {
 }
 
 XmlaTransportMode SchemaProbeTransportMode(XmlaTransportMode mode) {
-  if (mode == XmlaTransportMode::SX || mode == XmlaTransportMode::SX_XPRESS) {
-    return XmlaTransportMode::XPRESS;
-  }
   return mode;
 }
 
@@ -98,11 +95,11 @@ bool XmlaTransportIsSxXpress(XmlaTransportMode mode) {
 }
 
 bool EnableSsasFastRowParser() {
-  return ResolveBooleanEnv("PBI_SCANNER_ENABLE_SSAS_FAST_ROWS", false);
+  return ResolveBooleanEnv("PBI_SCANNER_ENABLE_SSAS_FAST_ROWS", true);
 }
 
 bool EnableStreamingSxParser() {
-  return ResolveBooleanEnv("PBI_SCANNER_ENABLE_STREAMING_SX", false);
+  return ResolveBooleanEnv("PBI_SCANNER_ENABLE_STREAMING_SX", true);
 }
 
 } // namespace duckdb

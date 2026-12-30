@@ -2,8 +2,10 @@
 
 #include "duckdb/common/types.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace duckdb {
 
@@ -20,11 +22,16 @@ public:
 
 private:
   static constexpr idx_t FRAME_HEADER_SIZE = 8;
+  static constexpr idx_t MAX_BLOCK_SIZE = 65535;
+  static constexpr idx_t OUTPUT_PAD_SIZE = 64;
 
-  void Compact(idx_t offset);
+  void CompactIfNeeded();
 
-  std::string buffer;
+  std::vector<uint8_t> buffer;
+  idx_t read_offset = 0;
   idx_t decompressed_bytes = 0;
+  bool seen_end_sentinel = false;
+  std::vector<uint8_t> frame_out;
 };
 
 } // namespace duckdb

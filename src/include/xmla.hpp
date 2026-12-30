@@ -2,6 +2,7 @@
 
 #include "http_client.hpp"
 
+#include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/value.hpp"
 
 #include <functional>
@@ -43,6 +44,7 @@ struct XmlaRequest {
   std::string statement;
   std::string effective_user_name;
   int64_t timeout_ms = 300000;
+  bool read_only = false;
 };
 
 struct XmlaParseTestResult {
@@ -78,6 +80,16 @@ public:
       const std::function<void(const std::vector<XmlaColumn> &columns)>
           &on_schema,
       const std::function<bool(const std::vector<Value> &row)> &on_row,
+      const std::function<bool()> &should_stop);
+  //! High-throughput zero-copy streaming execution directly into DuckDB
+  //! DataChunks (supports both warm known-schema Content=Data and cold
+  //! single-pass Content=SchemaData).
+  void ExecuteStreamingDirect(
+      const XmlaRequest &request, const std::vector<XmlaColumn> *known_columns,
+      bool include_schema,
+      const std::function<void(const std::vector<XmlaColumn> &columns)>
+          &on_schema,
+      const std::function<bool(unique_ptr<DataChunk> chunk)> &on_chunk,
       const std::function<bool()> &should_stop);
   void Stop();
 

@@ -8,7 +8,7 @@
 
 namespace duckdb {
 
-static std::string UrlDecode(const std::string &value) {
+static std::string UrlDecodePathSegment(const std::string &value) {
   std::string decoded;
   decoded.reserve(value.size());
 
@@ -23,10 +23,20 @@ static std::string UrlDecode(const std::string &value) {
       i += 2;
       continue;
     }
-    decoded.push_back(value[i] == '+' ? ' ' : value[i]);
+    decoded.push_back(value[i]);
   }
 
   return decoded;
+}
+
+static bool HasInvalidAuthorityChars(const std::string &authority) {
+  for (unsigned char c : authority) {
+    if (c <= 0x20 || c >= 0x7F || c == '?' || c == '#' || c == '@' ||
+        c == '\\' || c == '/') {
+      return true;
+    }
+  }
+  return false;
 }
 
 static std::string ExtractUrlAuthorityHost(const std::string &data_source) {
@@ -41,15 +51,12 @@ static std::string ExtractUrlAuthorityHost(const std::string &data_source) {
   }
 
   auto remainder = data_source.substr(scheme_len);
-  auto path_pos = remainder.find('/');
-  auto authority =
-      path_pos == std::string::npos ? remainder : remainder.substr(0, path_pos);
-  auto at_pos = authority.find('@');
-  if (at_pos != std::string::npos) {
-    authority = authority.substr(at_pos + 1);
-  }
+  auto delim_pos = remainder.find_first_of("/?#\\");
+  auto authority = delim_pos == std::string::npos
+                       ? remainder
+                       : remainder.substr(0, delim_pos);
   authority = Trimmed(authority);
-  if (authority.empty()) {
+  if (authority.empty() || HasInvalidAuthorityChars(authority)) {
     return std::string();
   }
 
@@ -112,9 +119,31 @@ PowerBIEndpoint ParsePowerBIEndpoint(const std::string &raw) {
   if (host.empty()) {
     throw InvalidInputException("Data Source host is required");
   }
+  auto host_lower = StringUtil::Lower(host);
+  bool is_localhost_desktop_candidate =
+      host_lower == "localhost" ||
+      StringUtil::StartsWith(host_lower, "localhost:");
+  if (!is_localhost_desktop_candidate && HasInvalidAuthorityChars(host)) {
+    throw InvalidInputException("Data Source host contains invalid characters");
+  }
 
   auto path = path_pos == std::string::npos ? std::string()
                                             : remainder.substr(path_pos + 1);
+  bool read_only = false;
+  auto query_pos = path.find('?');
+  if (query_pos != std::string::npos) {
+    auto query = StringUtil::Lower(Trimmed(path.substr(query_pos + 1)));
+    path = path.substr(0, query_pos);
+    auto params = StringUtil::Split(query, '&');
+    for (const auto &param : params) {
+      auto p = Trimmed(param);
+      if (p == "readonly" || p == "readonly=true" || p == "readonly=1") {
+        read_only = true;
+      } else if (p == "readwrite") {
+        read_only = false;
+      }
+    }
+  }
   while (!path.empty() && path.back() == '/') {
     path.pop_back();
   }
@@ -126,7 +155,8 @@ PowerBIEndpoint ParsePowerBIEndpoint(const std::string &raw) {
     throw InvalidInputException("Data Source workspace name is required");
   }
 
-  return PowerBIEndpoint{trimmed, host, UrlDecode(workspace_segment)};
+  return PowerBIEndpoint{trimmed, host, UrlDecodePathSegment(workspace_segment),
+                         read_only};
 }
 
 PowerBIConnectionConfig ParsePowerBIConnectionString(const std::string &raw) {

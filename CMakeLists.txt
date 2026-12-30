@@ -35,7 +35,9 @@ function(target_link_pbi_scanner_deps target)
       comsuppwd)
   endif()
   if(NOT EMSCRIPTEN)
-    target_compile_definitions(${target} PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
+    target_compile_definitions(
+      ${target} PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT
+                        CPPHTTPLIB_EXPECT_100_THRESHOLD=0)
     target_link_libraries(${target} OpenSSL::SSL OpenSSL::Crypto)
     if(ZLIB_FOUND)
       target_compile_definitions(${target} PRIVATE CPPHTTPLIB_ZLIB_SUPPORT)
@@ -53,6 +55,7 @@ set(EXTENSION_SOURCES
     src/pbi_platform.cpp
     src/pbi_scanner_extension.cpp
     src/dax_probe.cpp
+    src/dax_pushdown.cpp
     src/dax_column_names.cpp
     src/dax_query.cpp
     src/desktop.cpp
@@ -64,6 +67,9 @@ set(EXTENSION_SOURCES
     src/xmla_transport.cpp
     src/xmla_util.cpp
     src/xmla_value.cpp
+    src/xmla_binxml.cpp
+    src/arrow_ipc.cpp
+    src/powerbi_arrow.cpp
     src/xpress.cpp
     src/xmla.cpp)
 
