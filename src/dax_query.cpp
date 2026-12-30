@@ -19,6 +19,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/vector.hpp"
+#include "duckdb/common/vector/constant_vector.hpp"
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #if __has_include("duckdb/function/table_function_input.hpp")
@@ -885,6 +886,48 @@ RunTinyDaxProbeSync(ClientContext &context, const DaxQueryBindData &bind_data,
   return rows;
 }
 
+template <typename FilterSet, typename Fn>
+auto ForEachColumnFilterImpl(const FilterSet &filters, Fn &&fn, int)
+    -> decltype(filters.ColumnFilters(), void()) {
+  for (const auto &entry : filters.ColumnFilters()) {
+    if (!fn(entry.GetIndex(), entry.Filter())) {
+      return;
+    }
+  }
+}
+
+template <typename FilterSet, typename Fn>
+void ForEachColumnFilterImpl(const FilterSet &filters, Fn &&fn, long) {
+  for (const auto &entry : filters) {
+    if (!fn(entry.GetIndex(), entry.Filter())) {
+      return;
+    }
+  }
+}
+
+template <typename Filter>
+auto GetFilterColumnIndexesImpl(const Filter &filter, int)
+    -> decltype(filter.GetColumnIndexes()) {
+  return filter.GetColumnIndexes();
+}
+
+template <typename Filter>
+const vector<ProjectionIndex> &GetFilterColumnIndexesImpl(const Filter &filter,
+                                                          long) {
+  return filter.column_indexes;
+}
+
+template <typename BindDataPtr>
+auto GetMutableFunctionDataImpl(BindDataPtr &ptr, int)
+    -> decltype(&ptr.write()) {
+  return ptr ? &ptr.write() : nullptr;
+}
+
+template <typename BindDataPtr>
+FunctionData *GetMutableFunctionDataImpl(BindDataPtr &ptr, long) {
+  return ptr.get();
+}
+
 static void ExtractTableFiltersForDax(
     const TableFilterSet &filters, const vector<column_t> &column_ids,
     const std::vector<XmlaColumn> &bound_columns,
@@ -894,59 +937,63 @@ static void ExtractTableFiltersForDax(
     bool &all_required_exact_out) {
   all_required_exact_out = true;
 
-  for (const auto &entry : filters) {
-    idx_t scan_col_idx = entry.GetIndex();
-    if (scan_col_idx >= column_ids.size()) {
-      continue;
-    }
-    const auto &tf = entry.Filter();
-    if (tf.filter_type == TableFilterType::LEGACY_OPTIONAL_FILTER) {
-      continue;
-    }
-    column_t bidx = column_ids[scan_col_idx];
-    if (bidx >= bound_columns.size()) {
-      continue;
-    }
-    const auto &col = bound_columns[bidx];
-    unique_ptr<Expression> expr;
-    if (tf.filter_type == TableFilterType::EXPRESSION_FILTER) {
-      auto &ef = tf.Cast<ExpressionFilter>();
-      if (!ef.expr) {
-        continue;
-      }
-      expr = ef.expr->Copy();
-    } else {
-      auto converted = ExpressionFilter::FromTableFilter(tf, col.duckdb_type);
-      if (!converted || !converted->expr) {
-        continue;
-      }
-      expr = std::move(converted->expr);
-    }
-    if (ExpressionFilter::IsOptionalExpression(*expr)) {
-      continue;
-    }
+  ForEachColumnFilterImpl(
+      filters,
+      [&](ProjectionIndex scan_col_pidx, const TableFilter &tf) -> bool {
+        idx_t scan_col_idx = scan_col_pidx;
+        if (scan_col_idx >= column_ids.size()) {
+          return true;
+        }
+        if (tf.filter_type == TableFilterType::LEGACY_OPTIONAL_FILTER) {
+          return true;
+        }
+        column_t bidx = column_ids[scan_col_idx];
+        if (bidx >= bound_columns.size()) {
+          return true;
+        }
+        const auto &col = bound_columns[bidx];
+        unique_ptr<Expression> expr;
+        if (tf.filter_type == TableFilterType::EXPRESSION_FILTER) {
+          auto &ef = tf.Cast<ExpressionFilter>();
+          if (!ef.expr) {
+            return true;
+          }
+          expr = ef.expr->Copy();
+        } else {
+          auto converted =
+              ExpressionFilter::FromTableFilter(tf, col.duckdb_type);
+          if (!converted || !converted->expr) {
+            return true;
+          }
+          expr = std::move(converted->expr);
+        }
+        if (ExpressionFilter::IsOptionalExpression(*expr)) {
+          return true;
+        }
 
-    bool is_exact = false;
-    std::string dax_pred;
-    if (pushdown_enabled && parsed.rewritable && !parsed.has_order_by) {
-      std::string col_ref;
-      if (TryBuildDaxColumnRef(col.name, parsed, col_ref)) {
-        dax_pred = TryTranslateFilterExprToDax(*expr, col_ref, col.duckdb_type,
-                                               is_exact);
-      }
-    }
-    if (!dax_pred.empty()) {
-      dax_predicates_out.push_back(std::move(dax_pred));
-    }
-    if (!is_exact) {
-      all_required_exact_out = false;
-    }
-    LocalFilterSpec spec;
-    spec.scan_col_indexes = {scan_col_idx};
-    spec.expr = std::move(expr);
-    spec.only_for_fallback = is_exact;
-    local_filters_out.push_back(std::move(spec));
-  }
+        bool is_exact = false;
+        std::string dax_pred;
+        if (pushdown_enabled && parsed.rewritable && !parsed.has_order_by) {
+          std::string col_ref;
+          if (TryBuildDaxColumnRef(col.name, parsed, col_ref)) {
+            dax_pred = TryTranslateFilterExprToDax(*expr, col_ref,
+                                                   col.duckdb_type, is_exact);
+          }
+        }
+        if (!dax_pred.empty()) {
+          dax_predicates_out.push_back(std::move(dax_pred));
+        }
+        if (!is_exact) {
+          all_required_exact_out = false;
+        }
+        LocalFilterSpec spec;
+        spec.scan_col_indexes = {scan_col_idx};
+        spec.expr = std::move(expr);
+        spec.only_for_fallback = is_exact;
+        local_filters_out.push_back(std::move(spec));
+        return true;
+      },
+      0);
 
   for (const auto &mf : filters.GetMultiColumnFilters()) {
     if (!mf || mf->filter_type != TableFilterType::EXPRESSION_FILTER) {
@@ -958,8 +1005,9 @@ static void ExtractTableFiltersForDax(
     }
     all_required_exact_out = false;
     LocalFilterSpec spec;
-    spec.scan_col_indexes.reserve(ef.column_indexes.size());
-    for (auto pi : ef.column_indexes) {
+    const auto &ef_col_indexes = GetFilterColumnIndexesImpl(ef, 0);
+    spec.scan_col_indexes.reserve(ef_col_indexes.size());
+    for (auto pi : ef_col_indexes) {
       spec.scan_col_indexes.push_back(pi);
     }
     spec.expr = ef.expr->Copy();
@@ -1980,50 +2028,60 @@ static bool TryCollectExactFiltersFromLogicalGet(
     return false;
   }
   const auto &col_indexes = get.GetColumnIds();
-  for (const auto &entry : get.table_filters) {
-    idx_t scan_idx = entry.GetIndex();
-    if (scan_idx >= col_indexes.size()) {
-      return false;
-    }
-    const auto &tf = entry.Filter();
-    if (tf.filter_type == TableFilterType::LEGACY_OPTIONAL_FILTER) {
-      continue;
-    }
-    column_t bidx = col_indexes[scan_idx].GetPrimaryIndex();
-    if (bidx >= bind_data.columns.size()) {
-      return false;
-    }
-    const auto &col = bind_data.columns[bidx];
-    unique_ptr<Expression> expr;
-    if (tf.filter_type == TableFilterType::EXPRESSION_FILTER) {
-      auto &ef = tf.Cast<ExpressionFilter>();
-      if (!ef.expr) {
-        continue;
-      }
-      expr = ef.expr->Copy();
-    } else {
-      auto converted = ExpressionFilter::FromTableFilter(tf, col.duckdb_type);
-      if (!converted || !converted->expr) {
-        return false;
-      }
-      expr = std::move(converted->expr);
-    }
-    if (ExpressionFilter::IsOptionalExpression(*expr)) {
-      continue;
-    }
-    std::string col_ref;
-    if (!TryBuildDaxColumnRef(col.name, parsed, col_ref)) {
-      return false;
-    }
-    bool is_exact = false;
-    auto pred =
-        TryTranslateFilterExprToDax(*expr, col_ref, col.duckdb_type, is_exact);
-    if (pred.empty() || !is_exact) {
-      return false;
-    }
-    exact_preds_out.push_back(std::move(pred));
-  }
-  return true;
+  bool all_exact = true;
+  ForEachColumnFilterImpl(
+      get.table_filters,
+      [&](ProjectionIndex scan_pidx, const TableFilter &tf) -> bool {
+        idx_t scan_idx = scan_pidx;
+        if (scan_idx >= col_indexes.size()) {
+          all_exact = false;
+          return false;
+        }
+        if (tf.filter_type == TableFilterType::LEGACY_OPTIONAL_FILTER) {
+          return true;
+        }
+        column_t bidx = col_indexes[scan_idx].GetPrimaryIndex();
+        if (bidx >= bind_data.columns.size()) {
+          all_exact = false;
+          return false;
+        }
+        const auto &col = bind_data.columns[bidx];
+        unique_ptr<Expression> expr;
+        if (tf.filter_type == TableFilterType::EXPRESSION_FILTER) {
+          auto &ef = tf.Cast<ExpressionFilter>();
+          if (!ef.expr) {
+            return true;
+          }
+          expr = ef.expr->Copy();
+        } else {
+          auto converted =
+              ExpressionFilter::FromTableFilter(tf, col.duckdb_type);
+          if (!converted || !converted->expr) {
+            all_exact = false;
+            return false;
+          }
+          expr = std::move(converted->expr);
+        }
+        if (ExpressionFilter::IsOptionalExpression(*expr)) {
+          return true;
+        }
+        std::string col_ref;
+        if (!TryBuildDaxColumnRef(col.name, parsed, col_ref)) {
+          all_exact = false;
+          return false;
+        }
+        bool is_exact = false;
+        auto pred = TryTranslateFilterExprToDax(*expr, col_ref, col.duckdb_type,
+                                                is_exact);
+        if (pred.empty() || !is_exact) {
+          all_exact = false;
+          return false;
+        }
+        exact_preds_out.push_back(std::move(pred));
+        return true;
+      },
+      0);
+  return all_exact;
 }
 
 static void OptimizeDaxQueryNode(unique_ptr<LogicalOperator> &op) {
@@ -2047,16 +2105,20 @@ static void OptimizeDaxQueryNode(unique_ptr<LogicalOperator> &op) {
       if (agg_expr_base.GetExpressionClass() ==
           ExpressionClass::BOUND_AGGREGATE) {
         auto &agg_expr = agg_expr_base.Cast<BoundAggregateExpression>();
-        auto &bind_data = get.bind_data->Cast<DaxQueryBindData>();
+        const auto &ro_bind_data = get.bind_data->Cast<DaxQueryBindData>();
         if (agg_expr.Function().GetName() == Identifier("count_star") &&
             !agg_expr.IsDistinct() && !agg_expr.GetFilter() &&
-            agg_expr.GetChildren().empty() && bind_data.dax_pushdown_enabled &&
-            !bind_data.config.desktop_port && !bind_data.scalar_count &&
-            bind_data.pushed_limit < 0) {
-          auto parsed = ParseSingleEvaluateDax(bind_data.dax_text);
+            agg_expr.GetChildren().empty() &&
+            ro_bind_data.dax_pushdown_enabled &&
+            !ro_bind_data.config.desktop_port && !ro_bind_data.scalar_count &&
+            ro_bind_data.pushed_limit < 0) {
+          auto parsed = ParseSingleEvaluateDax(ro_bind_data.dax_text);
           std::vector<std::string> exact_preds;
-          if (parsed.rewritable && TryCollectExactFiltersFromLogicalGet(
-                                       get, bind_data, parsed, exact_preds)) {
+          if (parsed.rewritable &&
+              TryCollectExactFiltersFromLogicalGet(get, ro_bind_data, parsed,
+                                                   exact_preds)) {
+            auto &bind_data = GetMutableFunctionDataImpl(get.bind_data, 0)
+                                  ->Cast<DaxQueryBindData>();
             if (bind_data.single_pass_session) {
               bind_data.single_pass_session->Stop();
               bind_data.single_pass_session.reset();
@@ -2109,17 +2171,21 @@ static void OptimizeDaxQueryNode(unique_ptr<LogicalOperator> &op) {
           target_get = &op->children[0]->children[0]->Cast<LogicalGet>();
         }
         if (target_get && IsPbiScannerGet(*target_get)) {
-          auto &bind_data = target_get->bind_data->Cast<DaxQueryBindData>();
-          if (bind_data.dax_pushdown_enabled &&
-              !bind_data.config.desktop_port && !bind_data.scalar_count) {
-            auto parsed = ParseSingleEvaluateDax(bind_data.dax_text);
+          const auto &ro_bind_data =
+              target_get->bind_data->Cast<DaxQueryBindData>();
+          if (ro_bind_data.dax_pushdown_enabled &&
+              !ro_bind_data.config.desktop_port && !ro_bind_data.scalar_count) {
+            auto parsed = ParseSingleEvaluateDax(ro_bind_data.dax_text);
             std::vector<std::string> exact_preds;
             if (parsed.rewritable && !parsed.has_order_by &&
-                TryCollectExactFiltersFromLogicalGet(*target_get, bind_data,
+                TryCollectExactFiltersFromLogicalGet(*target_get, ro_bind_data,
                                                      parsed, exact_preds)) {
               int64_t lim_i64 = static_cast<int64_t>(n);
-              if (bind_data.pushed_limit < 0 ||
-                  lim_i64 < bind_data.pushed_limit) {
+              if (ro_bind_data.pushed_limit < 0 ||
+                  lim_i64 < ro_bind_data.pushed_limit) {
+                auto &bind_data =
+                    GetMutableFunctionDataImpl(target_get->bind_data, 0)
+                        ->Cast<DaxQueryBindData>();
                 bind_data.pushed_limit = lim_i64;
               }
             }

@@ -333,6 +333,21 @@ static HttpResponse TransformStreamResult(pbi_httplib::Result &result) {
   return response;
 }
 
+template <typename ClientT>
+auto SetHostnameAddrMapCompat(ClientT &client,
+                              std::map<std::string, std::string> addr_map, int)
+    -> decltype(client.set_direct_hostname_addr_map(std::move(addr_map)),
+                void()) {
+  client.set_direct_hostname_addr_map(std::move(addr_map));
+}
+
+template <typename ClientT>
+void SetHostnameAddrMapCompat(ClientT &client,
+                              std::map<std::string, std::string> addr_map,
+                              long) {
+  client.set_hostname_addr_map(std::move(addr_map));
+}
+
 static ManagedHttpClient CreateFreshClient(const string &proto_host_port,
                                            int64_t timeout_ms,
                                            bool keep_alive) {
@@ -350,7 +365,7 @@ static ManagedHttpClient CreateFreshClient(const string &proto_host_port,
   auto host = ExtractHost(proto_host_port);
   auto ipv4_address = TryResolveIPv4AddressCached(host);
   if (!ipv4_address.empty()) {
-    client->set_hostname_addr_map({{host, ipv4_address}});
+    SetHostnameAddrMapCompat(*client, {{host, ipv4_address}}, 0);
   }
   client->set_address_family(AF_INET);
   client->set_follow_location(false);
