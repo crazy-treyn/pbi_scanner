@@ -9,6 +9,7 @@ struct PowerBIEndpoint {
   std::string raw;
   std::string host;
   std::string workspace_name;
+  bool read_only = false;
 };
 
 struct PowerBIConnectionConfig {

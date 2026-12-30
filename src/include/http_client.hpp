@@ -64,11 +64,8 @@ public:
 
 private:
 #if PBI_USES_HTTPLIB_BACKEND
-  pbi_httplib::Client &PrepareClient(const std::string &url,
-                                     std::string &path_out);
   std::mutex mutex;
-  std::unique_ptr<pbi_httplib::Client> active_client;
-  std::string active_proto_host_port;
+  std::vector<pbi_httplib::Client *> in_flight_clients;
 #endif
   void ClearClient();
 

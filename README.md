@@ -10,7 +10,8 @@ DuckDB extension for querying Power BI Semantic Models with DAX. The supported D
 - Discover model metadata with `pbi_tables`, `pbi_columns`, `pbi_measures`, and `pbi_relationships`
 - Multiple auth paths: `azure_cli`, `access_token`, and `service_principal`
 - DuckDB secret integration via `TYPE azure` secrets (`credential_chain` / `service_principal`)
-- Power BI locator support (`powerbi://...`) plus direct XMLA fast path (`https://.../xmla?...`)
+- Power BI locator support (`powerbi://...`, including `?readonly` routing) plus direct XMLA fast path (`https://.../xmla?...`)
+- Optional Arrow streaming transport (`SET pbi_scanner_transport = 'arrow'`), automatic SQL-to-DAX pushdown, and opt-in parallel partitioned queries
 - Query an open Power BI Desktop model on Windows without publishing it
 - Local metadata cache for resolved targets/schemas (no token/secret persistence)
 - DuckDB-Wasm build support for `wasm_mvp` and `wasm_eh` (see [docs/wasm.md](docs/wasm.md))
@@ -114,6 +115,12 @@ Replace the workspace and semantic model placeholders with values you can access
 Data Source=powerbi://api.powerbi.com/v1.0/myorg/Example%20Workspace;Initial Catalog=example_semantic_model;
 ```
 
+Append `?readonly` (also `?readonly=true` or `?readonly=1`) to route `powerbi://` queries to read-only replicas when query scale-out is enabled on your capacity (`?readwrite` restores the default; ignored on direct XMLA):
+
+```sql
+Data Source=powerbi://api.powerbi.com/v1.0/myorg/Example%20Workspace?readonly;Initial Catalog=example_semantic_model;
+```
+
 #### Power BI Desktop (Windows)
 
 Open a PBIX with an imported model. Run native DuckDB (MSVC build) on the same Windows machine, under the same account, with the [Microsoft Analysis Services OLE DB provider (MSOLAP)](https://learn.microsoft.com/analysis-services/client-libraries) installed for DuckDB's architecture. Desktop alone may not register the provider.
@@ -164,6 +171,22 @@ Use the direct XMLA form when you already have a resolved target and want to byp
 
 `duckdb_functions()` shows each function's description, examples, and parameter names and types.
 
+### Execution options
+
+The options below are DuckDB session settings configured with `SET` (they are not `dax_query` / `pbi_*` named parameters):
+
+```sql
+SET pbi_scanner_transport = 'arrow';          -- 'xmla' (default) or 'arrow'
+SET pbi_scanner_dax_pushdown = true;          -- default: true
+SET pbi_scanner_parallel_partitions = 4;      -- 1..32, default: 1
+SET pbi_scanner_partition_column = 'Region';  -- optional, default: '' (auto)
+```
+
+- **`pbi_scanner_transport`**: `'xmla'` (default) or `'arrow'`. Arrow streaming is used for eligible native `powerbi://` DAX queries and automatically falls back to XMLA for direct XMLA, Power BI Desktop, DuckDB-Wasm, `$SYSTEM.*` DMVs, or SQL-syntax queries. Set `PBI_SCANNER_TRANSPORT=arrow` in the environment to start new sessions in Arrow mode.
+- **`pbi_scanner_dax_pushdown`**: default `true`. Pushes selected columns, safe `WHERE` filters, `LIMIT`, and `SELECT COUNT(*)` into single-`EVALUATE` DAX queries. Ambiguous filters still run locally in DuckDB, and if a semantic model rejects a rewritten query it automatically falls back to the original DAX. Ignored for Power BI Desktop.
+- **`pbi_scanner_parallel_partitions`**: integer from `1` to `32` (default `1`). When greater than `1`, slices an eligible query across a partition column and streams partitions concurrently; falls back to a single stream if slicing is not applicable.
+- **`pbi_scanner_partition_column`**: optional column name for parallel slicing (accepts raw or normalized names such as `Region`, `[Region]`, or `'Account'[Region]`). Leave empty (or `'auto'`) to automatically choose an integer key/ID column, then date/timestamp, then text. Unknown column names raise an error.
+
 ### Authentication Modes
 
 `dax_query(...)` supports:
@@ -171,6 +194,8 @@ Use the direct XMLA form when you already have a resolved target and want to byp
 - `auth_mode := 'azure_cli'`
 - `auth_mode := 'access_token'`
 - `auth_mode := 'service_principal'`
+
+When using `azure_cli`, the extension reads valid tokens from Azure CLI's local MSAL cache first and falls back to invoking `az` when needed. Set `PBI_SCANNER_DISABLE_MSAL_CACHE=1` to skip the local MSAL cache and always invoke `az`.
 
 Set a session default when using direct auth modes:
 
@@ -214,8 +239,11 @@ FROM dax_query(
 
 ### Schema probe row limit
 
-`dax_query` uses a limited schema probe (`TOPN`) during bind to discover column
-types without scanning the full result. Control the row limit with a named
+By default on native builds, `dax_query` discovers column types in a single pass
+without a separate schema probe round-trip. When single-pass discovery is
+unavailable (such as DuckDB-Wasm) or disabled via
+`PBI_SCANNER_DISABLE_SINGLE_PASS=1`, `dax_query` falls back to a limited schema
+probe (`TOPN`) during bind. Control that fallback row limit with a named
 parameter or a process-wide environment variable:
 
 ```sql

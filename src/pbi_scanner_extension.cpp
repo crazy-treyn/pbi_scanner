@@ -8,6 +8,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
+#include <cstdlib>
 #include <string>
 
 namespace duckdb {
@@ -29,6 +30,35 @@ static void SetPbiScannerAuthMode(ClientContext &context, SetScope scope,
     return;
   }
   throw InvalidInputException("unsupported auth_mode \"%s\"", value);
+}
+
+static void SetPbiScannerTransport(ClientContext &context, SetScope scope,
+                                   Value &parameter) {
+  (void)context;
+  (void)scope;
+  auto value = StringUtil::Lower(Trimmed(parameter.ToString()));
+  if (value.empty() || value == "xmla") {
+    parameter = Value("xmla");
+    return;
+  }
+  if (value == "arrow") {
+    parameter = Value("arrow");
+    return;
+  }
+  throw InvalidInputException(
+      "unsupported pbi_scanner_transport \"%s\" (expected xmla or arrow)",
+      value);
+}
+
+static void SetPbiScannerParallelPartitions(ClientContext &context,
+                                            SetScope scope, Value &parameter) {
+  (void)context;
+  (void)scope;
+  auto val = parameter.GetValue<int64_t>();
+  if (val < 1 || val > 32) {
+    throw InvalidInputException(
+        "pbi_scanner_parallel_partitions must be between 1 and 32");
+  }
 }
 
 static const string kExampleConnectionString =
@@ -67,12 +97,41 @@ static void LoadInternal(ExtensionLoader &loader) {
                             "(access_token, azure_cli, service_principal)",
                             LogicalType::VARCHAR, Value(""),
                             SetPbiScannerAuthMode);
+  string default_transport = "xmla";
+  if (auto *env_transport = std::getenv("PBI_SCANNER_TRANSPORT")) {
+    auto normalized = StringUtil::Lower(Trimmed(env_transport));
+    if (normalized == "arrow") {
+      default_transport = "arrow";
+    }
+  }
+  config.AddExtensionOption(
+      "pbi_scanner_transport",
+      "Execution transport for Power BI DAX queries (xmla or arrow; default "
+      "xmla)",
+      LogicalType::VARCHAR, Value(default_transport), SetPbiScannerTransport);
+  config.AddExtensionOption("pbi_scanner_dax_pushdown",
+                            "Push DuckDB projections, filters, LIMIT, and "
+                            "COUNT(*) into single-EVALUATE "
+                            "DAX queries when provably safe (default true)",
+                            LogicalType::BOOLEAN, Value::BOOLEAN(true));
+  config.AddExtensionOption(
+      "pbi_scanner_parallel_partitions",
+      "Number of parallel partitioned DAX streams to execute concurrently "
+      "(1..32, default 1)",
+      LogicalType::BIGINT, Value::BIGINT(1), SetPbiScannerParallelPartitions);
+  config.AddExtensionOption(
+      "pbi_scanner_partition_column",
+      "Optional column name to slice on when pbi_scanner_parallel_partitions > "
+      "1 (default empty = auto-select)",
+      LogicalType::VARCHAR, Value(""));
   config.AddExtensionOption(
       "normalize_dax_column_names",
       "When true, strip DAX square brackets and table qualifiers from "
       "dax_query and pbi_* metadata table function column names (default "
       "off; opt in via SET or normalize_dax_column_names)",
       LogicalType::BOOLEAN, Value::BOOLEAN(false));
+
+  RegisterDaxQueryOptimizer(config);
 
   RegisterDocumentedTableFunction(
       loader, CreateDaxQueryFunction(),
